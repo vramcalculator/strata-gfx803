@@ -21,7 +21,7 @@ printf reads `% s` as a conversion and dereferences a garbage vararg.  So:
 - every error path that calls `usage()` - an unknown argument, "--tokens is required" -
   crashes before the reason reaches stderr, which hides the real problem.
 
-`patches/0002-strata-v0.2.28-usage-percent.patch` escapes it (`3%%`); `scripts/02-build-strata.sh`
+`patches/0002-strata-v0.2.29-usage-percent.patch` escapes it (`3%%`); `scripts/02-build-strata.sh`
 applies it after the gfx803 patch.  This is an upstream bug and is worth reporting to
 [Niko1221/Strata](https://github.com/Niko1221/Strata) independently of gfx803.
 

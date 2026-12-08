@@ -5,7 +5,7 @@ M = "/mnt/fast/llm-models/qwen4-35b/UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of
 ARGS = ["-c", "65536", "--n-cpu-moe", "27", "-ngl", "999", "-ot", "per_layer_token_embd=CPU", "--load-mode", "mmap",
         "--lazy-mode", "on", "-fa", "on", "--fit", "off", "-t", "4", "-ub", "2048", "-ctk", "q8_0", "-ctv", "q8_0"]
 PORT = 8099
-OUT = "/mnt/fast/build/gemini/opus"
+OUT = "/work/bench"
 VRAM = os.path.realpath("/sys/class/drm/renderD128/device") + "/mem_info_vram_used"
 rd = lambda: int(open(VRAM).read()) >> 20
 def ram():
@@ -32,7 +32,7 @@ for run in (1, 2, 3):
         except Exception: pass
         if proc.poll() is not None or time.time() - t > 1800: break
         time.sleep(1)
-    row = {"label": f"opus-llama-prose-run{run}", "base_vram_mib": base, "load_s": round(time.time() - t, 1), "rows": []}
+    row = {"label": f"llama-prose-run{run}", "base_vram_mib": base, "load_s": round(time.time() - t, 1), "rows": []}
     post("/completion", {"prompt": P["prose8k"][:500], "n_predict": 32, "temperature": 0, "cache_prompt": False})
     for k in ("prose1k", "prose8k"):
         peak["v"] = 0; peak["r"] = 0

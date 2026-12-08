@@ -1,5 +1,5 @@
 #!/bin/sh
-# Strata v0.2.28 + the gfx803 patch, built inside the rocBLAS image from step 1.
+# Strata v0.2.29 + the gfx803 patch, built inside the rocBLAS image from step 1.
 # Optional env: WORK (default $PWD/work), MODELS (default $WORK/models), IMAGE, CONTAINER (default strata803),
 # DOCKER (default docker), JOBS (default 3).
 set -eu
@@ -16,26 +16,26 @@ mkdir -p "$MODELS"
 MODELS=$(cd "$MODELS" && pwd)
 
 cd "$WORK"
-[ -d strata ] || git clone --depth 1 --branch v0.2.28 https://github.com/Niko1221/Strata.git strata
+[ -d strata ] || git clone --depth 1 --branch v0.2.29 https://github.com/Niko1221/Strata.git strata
 cd strata
 # Apply the patch, or stop: building an unpatched tree fails later with a less useful error.
-if git apply --check "$REPO/patches/strata-v0.2.28-gfx803.patch" 2>/dev/null; then
-  git apply "$REPO/patches/strata-v0.2.28-gfx803.patch"
-elif git apply --reverse --check "$REPO/patches/strata-v0.2.28-gfx803.patch" 2>/dev/null; then
+if git apply --check "$REPO/patches/strata-v0.2.29-gfx803.patch" 2>/dev/null; then
+  git apply "$REPO/patches/strata-v0.2.29-gfx803.patch"
+elif git apply --reverse --check "$REPO/patches/strata-v0.2.29-gfx803.patch" 2>/dev/null; then
   echo "patch already applied"
 else
-  echo "the patch does not apply to this Strata tree (expected tag v0.2.28)" >&2
+  echo "the patch does not apply to this Strata tree (expected tag v0.2.29)" >&2
   exit 1
 fi
 
 # The usage() SIGSEGV: the help text carries a literal "3%" into fprintf's format,
 # so every help/error path dies before printing its message.  See docs/SERVE.md.
-if git apply --check "$REPO/patches/0002-strata-v0.2.28-usage-percent.patch" 2>/dev/null; then
-  git apply "$REPO/patches/0002-strata-v0.2.28-usage-percent.patch"
-elif git apply --reverse --check "$REPO/patches/0002-strata-v0.2.28-usage-percent.patch" 2>/dev/null; then
+if git apply --check "$REPO/patches/0002-strata-v0.2.29-usage-percent.patch" 2>/dev/null; then
+  git apply "$REPO/patches/0002-strata-v0.2.29-usage-percent.patch"
+elif git apply --reverse --check "$REPO/patches/0002-strata-v0.2.29-usage-percent.patch" 2>/dev/null; then
   echo "usage-percent patch already applied"
 else
-  echo "the usage-percent patch does not apply to this Strata tree (expected tag v0.2.28)" >&2
+  echo "the usage-percent patch does not apply to this Strata tree (expected tag v0.2.29)" >&2
   exit 1
 fi
 

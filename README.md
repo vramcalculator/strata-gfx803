@@ -83,20 +83,24 @@ instead of 21.2, and the two builds gave different tokens. The current patch fix
 1. **A ROCm that accepts the card.** Ubuntu's ROCm 7.1 runtime refuses the card at agent creation ("deprecated doorbell
    type"). The runtime and rocBLAS from [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803) (commit `8a28235`,
    read and built locally, stages `rocr-clr` and `rocblas` only) restore it on ROCm 10.1.
-2. **Strata v0.2.28 built through its gfx906 (wave64) compat layer, retargeted to gfx803:**
-   `patches/strata-v0.2.28-gfx803.patch`, 6 files, 49 lines added and 4 removed:
-   - four missing CUDA-to-HIP aliases in `engine/include/strata/platform/hip_compat/strata_hip.h`;
+2. **Strata v0.2.29 built through its gfx906 (wave64) compat layer, retargeted to gfx803:**
+   `patches/strata-v0.2.29-gfx803.patch`, 8 files, 55 lines added and 8 removed:
+   - six missing CUDA-to-HIP aliases in `engine/include/strata/platform/hip_compat/strata_hip.h`;
    - nvcc's implicit `cuda_runtime.h` include reproduced for HIP units (`-include cuda_runtime.h` in `hip.cmake`), so
      `kv_fp8.hpp` sees `__forceinline__` and `strata_hip.h` defines `HIP_DISABLE_WARP_SYNC_BUILTINS` before
      `<hip/hip_runtime.h>` (Strata's 32-lane shuffle shims stay in use);
    - `engine/cmake/strata_geometry.cmake` checks `STRATA_HIP_GFX906` alongside `STRATA_ENABLE_CUDA` for
      `STRATA_Q4_OPT=1`, so a fresh configure matches a reconfigure;
+   - four calls in `engine/src/core/session.cpp` and `verify.cpp` to kernels that every HIP build compiles out are
+     skipped on the gfx906 compat layer too (new in v0.2.29; without it the link fails);
    - gfx803 joins gfx900 on the existing fallback for `v_fma_mixlo_f16` in `engine/src/prefill/kernels.cu`;
    - opt-in `STRATA_ARENA_HOSTMALLOC=1` (ignored when `STRATA_ARENA_PIN_GIB=none` is set): the expert arena is allocated
      with `cudaHostAlloc` (`hipHostMalloc`). On gfx8 (40-bit GPU VA) a registered `mmap` range gets a different GPU
      address and copies from it crash in the runtime (`repro/regtest.hip`). If the driver refuses the allocation (about
      13.25 GiB per process on this box, `repro/hmlimit.hip`), the arena falls back to an unregistered mmap arena instead
      of the registered one that would crash (`results/fallback-test/`, `results/v2-verification/`).
+   - the figures in this README were measured on v0.2.28 with the same changes. On v0.2.29 one check run on the same
+     card gave the same 64 greedy tokens as v0.2.28 (UD-Q2_K_XL, `STRATA_ARENA_PIN_GIB=none`, 21.7 tok/s decode).
 3. **Run settings:** `--prefill 4096` (fewer expert re-streams per prompt) and `STRATA_ARENA_PIN_GIB=none` (works for any
    quant size; the recommended default and what every figure above used). `STRATA_ARENA_HOSTMALLOC=1` gives DMA copies
    at the same 8K prefill speed (217 to 219 tok/s), but decode on short prompts was slower in single runs (12.2 to 14.7
@@ -107,7 +111,7 @@ instead of 21.2, and the two builds gave different tokens. The current patch fix
 
 ```sh
 scripts/01-build-rocm-gfx803.sh                          # Docker image with the gfx803 runtime + rocBLAS (hours)
-MODELS=/path/to/models scripts/02-build-strata.sh        # Strata v0.2.28 + the patch, built for gfx803 in that image
+MODELS=/path/to/models scripts/02-build-strata.sh        # Strata v0.2.29 + the patch, built for gfx803 in that image
 # paths below are as seen inside the container: $MODELS is mounted at /models (read-only)
 scripts/03-prepare-model.sh UD-Q2_K_XL /models/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf
 

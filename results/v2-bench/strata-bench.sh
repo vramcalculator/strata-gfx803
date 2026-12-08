@@ -4,9 +4,9 @@ export LD_LIBRARY_PATH=/opt/rocm/lib
 BIN=/w/build-v2/strata
 P=/w/prompts
 D=$(readlink -f /sys/class/drm/renderD128/device)
-OUT=/w/opus/logs
+OUT=/w/bench/logs
 mkdir -p "$OUT"
-R=/w/opus/strata-summary.txt
+R=/w/bench/strata-summary.txt
 : > "$R"
 run_one() {
   name=$1; odir=$2; s2=$3; tok=$4; ctx=$5; extra=$6
