@@ -1,0 +1,55 @@
+RESULT mtp_prompt1 rc=0 base_vram=231 vram_peak=7828 gtt_peak=28 ram_peak=14975 | speculation 26 rounds of 5, drafts accepted 39 of 47 (0.830), 2.50 tokens per round suffix drafts 0 windows, drafts accepted 0 of 0 mtp 9.216 ms/round drafting (25 rounds), MTP prompt 77.2 ms, 681 MiB of VRAM decode 64 tokens in 2133.9 ms -> 29.99 tok/s prefill 18 tokens in 1533.4 ms -> 11.74 tok/s (time to first token 2120.9 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 510 MiB of VRAM (experts 432, dense 61), files read in 2.20 s (224 MiB/s)
+strata generate: expert cache auto: 4.54 GiB free, 256 MiB reserved (+175 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 3239 slots
+strata generate: expert cache 3239 slots, 3.86 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 51.1 ms
+strata verify: captured the 2-token window (upload no error, sync no error) in 14.4 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 13.0 ms
+mtp                      9.216 ms/round drafting (25 rounds), MTP prompt 77.2 ms, 681 MiB of VRAM
+RESULT mtp_code1k rc=0 base_vram=231 vram_peak=7829 gtt_peak=28 ram_peak=15089 | speculation 96 rounds of 5, drafts accepted 163 of 191 (0.853), 2.70 tokens per round suffix drafts 51 windows, drafts accepted 132 of 157 mtp 6.925 ms/round drafting (95 rounds), MTP prompt 29.1 ms, 752 MiB of VRAM decode 256 tokens in 9185.8 ms -> 27.87 tok/s prefill 999 tokens in 7954.0 ms -> 125.60 tok/s (time to first token 8639.4 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 582 MiB of VRAM (experts 432, dense 61), files read in 2.00 s (246 MiB/s)
+strata generate: expert cache auto: 3.82 GiB free, 256 MiB reserved (+175 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2639 slots
+strata generate: expert cache 2639 slots, 3.15 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 97.2 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 13.4 ms
+strata verify: captured the 5-token window (upload no error, sync no error) in 13.5 ms
+strata verify: captured the 4-token window (upload no error, sync no error) in 14.8 ms
+RESULT mtp_code8k rc=0 base_vram=231 vram_peak=7829 gtt_peak=28 ram_peak=15210 | speculation 93 rounds of 5, drafts accepted 164 of 196 (0.837), 2.76 tokens per round suffix drafts 52 windows, drafts accepted 129 of 155 mtp 7.842 ms/round drafting (92 rounds), MTP prompt 209.2 ms, 752 MiB of VRAM decode 256 tokens in 8897.2 ms -> 28.77 tok/s prefill 7999 tokens in 37146.7 ms -> 215.34 tok/s (time to first token 46942.7 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 582 MiB of VRAM (experts 432, dense 61), files read in 1.49 s (331 MiB/s)
+strata generate: expert cache auto: 3.82 GiB free, 256 MiB reserved (+175 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2639 slots
+strata generate: expert cache 2639 slots, 3.15 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 96.8 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 13.7 ms
+strata verify: captured the 4-token window (upload no error, sync no error) in 13.3 ms
+strata verify: captured the 2-token window (upload no error, sync no error) in 16.4 ms
+RESULT mtp_prose1k rc=0 base_vram=231 vram_peak=7829 gtt_peak=28 ram_peak=15092 | speculation 140 rounds of 5, drafts accepted 117 of 131 (0.893), 1.84 tokens per round suffix drafts 10 windows, drafts accepted 18 of 30 mtp 5.767 ms/round drafting (139 rounds), MTP prompt 29.4 ms, 752 MiB of VRAM decode 256 tokens in 9318.8 ms -> 27.47 tok/s prefill 999 tokens in 7883.4 ms -> 126.72 tok/s (time to first token 8556.2 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 582 MiB of VRAM (experts 432, dense 61), files read in 1.91 s (258 MiB/s)
+strata generate: expert cache auto: 3.82 GiB free, 256 MiB reserved (+175 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2639 slots
+strata generate: expert cache 2639 slots, 3.15 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 100.0 ms
+strata verify: captured the 2-token window (upload no error, sync no error) in 15.9 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 14.8 ms
+strata verify: captured the 4-token window (upload no error, sync no error) in 16.0 ms
+RESULT mtp_prose1k_nosfx rc=0 base_vram=231 vram_peak=7821 gtt_peak=28 ram_peak=15074 | speculation 170 rounds of 3, drafts accepted 87 of 105 (0.829), 1.51 tokens per round mtp 5.444 ms/round drafting (169 rounds), MTP prompt 29.6 ms, 751 MiB of VRAM decode 256 tokens in 10316.7 ms -> 24.81 tok/s prefill 999 tokens in 8778.1 ms -> 113.81 tok/s (time to first token 13676.2 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 580 MiB of VRAM (experts 432, dense 61), files read in 1.81 s (272 MiB/s)
+strata generate: expert cache auto: 3.82 GiB free, 256 MiB reserved (+173 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2642 slots
+strata generate: expert cache 2643 slots, 3.15 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 98.6 ms
+strata verify: captured the 2-token window (upload no error, sync no error) in 16.3 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 15.0 ms
+mtp                      5.444 ms/round drafting (169 rounds), MTP prompt 29.6 ms, 751 MiB of VRAM
+RESULT mtp_prose8k_nosfx rc=0 base_vram=231 vram_peak=7822 gtt_peak=28 ram_peak=15206 | speculation 139 rounds of 3, drafts accepted 117 of 133 (0.880), 1.84 tokens per round mtp 6.625 ms/round drafting (138 rounds), MTP prompt 209.7 ms, 751 MiB of VRAM decode 256 tokens in 9830.2 ms -> 26.04 tok/s prefill 7999 tokens in 38284.9 ms -> 208.93 tok/s (time to first token 38977.1 ms) 
+strata mtp: draft layer loaded (native Q4_K/Q4_K), 580 MiB of VRAM (experts 432, dense 61), files read in 1.69 s (291 MiB/s)
+strata generate: expert cache auto: 3.82 GiB free, 256 MiB reserved (+173 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 2642 slots
+strata generate: expert cache 2643 slots, 3.15 GiB of VRAM; policy is
+strata mtp: draft head over 106299 tokens (170.3 MiB)
+strata verify: captured the 1-token window (upload no error, sync no error) in 96.6 ms
+strata verify: captured the 3-token window (upload no error, sync no error) in 13.7 ms
+strata verify: captured the 2-token window (upload no error, sync no error) in 14.6 ms
+mtp                      6.625 ms/round drafting (138 rounds), MTP prompt 209.7 ms, 751 MiB of VRAM
+STRATA_MTP_DONE

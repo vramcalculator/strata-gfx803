@@ -7,10 +7,44 @@ Everything here was measured on one machine: Intel Core i5-6600 (4 cores), 16 GB
 Sapphire Nitro+ RX 580 8 GB (GDDR5, PCIe 3.0 x16), Ubuntu 26.04, headless. Write-up:
 [Qwen 4 35B on RX 580](https://vramcalculator.com/qwen-4-35b-rx-580-8gb/).
 
-All figures below are medians of 3 fresh starts on the current patch, 256 new tokens, `--kv int8 --spec 2 --prefill 4096`,
-`STRATA_ARENA_PIN_GIB=none`. Raw logs: `results/v2-bench/`.
+All figures below are medians of 3 fresh starts on the current patch (unless marked as single runs), 256 new tokens,
+`--kv int8 --prefill 4096`, `STRATA_ARENA_PIN_GIB=none`. Raw logs: `results/gsq-rco-iq3s/` (v0.2.29) and
+`results/v2-bench/` (v0.2.28).
 
-## Headline: an officially supported quant, UD-IQ3_XXS, runs correctly
+## Headline: ISTA GSQ-RCO IQ3_S + built-in MTP on Strata v0.2.29 (24.8 to 28.8 tok/s)
+
+The best setup measured on this 8 GB / 16 GB machine is
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) **IQ3_S**
+(`3.50 bpw`, 16.61 GB model file, 21.76 GB Q8_0 n-gram table on the SSD; 98.4% of BF16 task average in ISTA DASLab's
+five-benchmark evaluation) paired with its built-in `blk.40` native Q4_K MTP draft layer (`--spec 3 --spec-min-p 0.5`).
+Like for like against `UD-IQ3_XXS`, its runtime expert arena is **12.22 GiB vs 13.20 GiB**, and peak system RAM at 64K
+was **14.68 to 14.84 GiB** (desktop running, `231 MiB` idle VRAM) vs **14.94 of 15.06 GiB** (headless on `UD-IQ3_XXS`).
+
+64K window, desktop running (`231 MiB` idle VRAM). `llama.cpp` Vulkan b12974 ran with `--n-cpu-moe 29` (11 of 40 expert
+layers on the GPU, medians of 3). Strata v0.2.29 ran medians of 3 without MTP and single runs with `blk.40` MTP (`582 MiB`
+VRAM at load, `657 MiB` in server mode). Raw logs: `results/gsq-rco-iq3s/`.
+
+| Prompt (64K window) | llama.cpp Vulkan | Strata v0.2.29 (no MTP) | Strata v0.2.29 + blk.40 MTP |
+|---|--:|--:|--:|
+| Decode, 1K prose (no suffix draft) | 13.2 tok/s | 21.0 tok/s | **24.8 tok/s** |
+| Decode, 8K prose (no suffix draft) | 12.9 tok/s | 20.1 tok/s | **26.0 tok/s** |
+| Decode, 1K prose (with suffix draft) | 13.2 tok/s | 20.9 tok/s | **27.5 tok/s** |
+| Decode, 1K code | 12.5 tok/s | **30.5 tok/s** | 27.9 tok/s |
+| Decode, 8K code | 11.6 tok/s | 26.9 tok/s | **28.8 tok/s** |
+| Prefill, 1K / 8K code | 158 / 218 tok/s | 124 / 214 tok/s | 125.6 / 215.3 tok/s |
+| Peak VRAM (whole card, 231 MiB idle) | 7,448 to 7,466 MiB | 7,825 to 7,833 MiB | 7,821 to 7,829 MiB |
+
+**Greedy tokens on the same file and prompt ids: 64 of 64 identical to llama.cpp** on the factual prompt, with MTP on
+and off (`results/gsq-rco-iq3s/cmp_strata.txt` vs `cmp_llama.txt`).
+
+**Real-world agent demo:** serving this exact `GSQ-RCO IQ3_S` + `blk.40` MTP + elastic CPU `strata-vision` setup over
+LAN to `opencode` at 96K context held through two multi-hour 3D coding sessions (**133 completed turns, 190 tool calls,
+97.6K peak context, 25.5 to 26.7 tok/s median live decode, 9 to 12 s median warm turn wait**). See the live
+[Moka benchmark page](https://vramcalculator.com/moka-benchmark/) and
+[YouTube run film](https://www.youtube.com/watch?v=fig48aNb_Kc) for the real-world output, and
+[docs/SERVE.md](docs/SERVE.md) for the exact 96K server config.
+
+## Earlier baseline: UD-IQ3_XXS (Strata v0.2.28, headless)
 
 Qwen4-35B-A3B **UD-IQ3_XXS** (on Strata's supported Qwen 4 list), 64K window:
 
@@ -73,10 +107,23 @@ of GPU time at 8K and 0.5% at 1K, while expert GEMMs and dequant take 44% and 68
 Strata on any GPU (no GPU kernels for IQ1_S / IQ2_XXS experts in this engine).
 
 **A note on older figures.** The first version of this port was built with a CMake configure-order bug (upstream, reported in
-[draft PR #8331](https://github.com/Niko1221/Strata/pull/8331)) that left Strata's Qwen 4 speed-ups (`STRATA_Q4_OPT`) off on a fresh build and on after a
+[PR #8331](https://github.com/Niko1221/Strata/pull/8331), closed on 8 Dec 2026 in a merge-conflict housekeeping sweep;
+the bug is still in upstream `main`) that left Strata's Qwen 4 speed-ups (`STRATA_Q4_OPT`) off on a fresh build and on after a
 reconfigure. Every figure published before 6 Dec 2026 came from a build with them off: prose decode was 17.4 tok/s
 instead of 21.2, and the two builds gave different tokens. The current patch fixes it; the older logs are kept in
 `results/` (top level, `iq3_xxs/`, `determinism/`) for the record.
+
+## What does not help on Polaris prefill
+
+Two prefill ideas were tested on `v0.2.29` and closed so the next builder does not spend time repeating them:
+
+- **RDNA1 SDWA `dp4a`:** the gfx906 compat path already goes through `strata_hip.h` and clang already emits `344,924`
+  `v_mul_i32_i24_sdwa` instructions in the `gfx803` binary. More importantly, Qwen 4 prefill runs 40 of 40 layers on the
+  FP16 path (zero int8 layers), so `dp4a` changes nothing.
+- **FP32 SGEMM (`STRATA_RDNA2_SGEMM=all`):** tested A/B at `--vram-reserve-mib 256` and `512`
+  (`results/gsq-rco-iq3s/sgemm-ab-summary.txt`). On `gfx803`, `hipblasSgemm` (`Type_SS`) is **1.70x to 1.92x slower**
+  than rocBLAS FP16 `HS_HPA` (`108.0` down to `56.3-57.3 tok/s` at 1K; `214.9` down to `125.1-126.4` at 8K), losing on
+  both expert GEMMs and dense `T=4096` projections.
 
 ## What it took
 
@@ -130,16 +177,18 @@ with ~100 GB free, 16 GB RAM or more, PCIe ASPM off. See Schaka's README for the
 
 ## The OpenAI server
 
-`strata generate` is not the only way in: the upstream server (`terminal/serve/server.py`)
-runs on this card after two fixes - a `usage()` format-string SIGSEGV in the engine, and
-`STRATA_ARENA_PIN_GIB=none` (the pinned arena crashes on gfx8).  Config, commands and the
-measured numbers are in [docs/SERVE.md](docs/SERVE.md).
+`strata generate` is not the only way in: the upstream server (`terminal/serve/server.py`) runs on this card with
+**native MTP drafting, elastic CPU vision (`strata-vision`) and native tool calling** after two fixes (a `usage()`
+format-string SIGSEGV in the engine, and `STRATA_ARENA_PIN_GIB=none`). Tested over multi-hour `opencode` sessions at 96K
+context. Configs, stability rules (free VRAM floor and watchdog), commands and measured numbers are in
+[docs/SERVE.md](docs/SERVE.md).
 
 ## Credits
 
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (MIT).
 - gfx803 ROCm runtime and rocBLAS patches: [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803).
-- Model files: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+- OpenAI server `usage()` fix, initial `docs/SERVE.md`, and independent RX 580 `v0.2.29` confirmation (`UD-IQ4_XS` + MTP at `31.5` engine / `26.9` wall tok/s): [@alexinthesky](https://github.com/alexinthesky) (PR #1).
+- Model files: [ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) and [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
 - Earlier attempt: minkiboo's draft [PR #2765](https://github.com/Niko1221/Strata/pull/2765) ran Strata's Qwen 3.6
   engine on an RX 580 in October 2026 (2K context; streamed expert batches hit GPU memory faults).
 
