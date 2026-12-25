@@ -1,0 +1,31 @@
+--- a/app/host/dist/index.html
++++ b/app/host/dist/index.html
+@@ -31,5 +31,6 @@
+   </head>
+   <body>
+     <div id="root"></div>
++    <script defer src="/gfx803-mode.js"></script>
+   </body>
+ </html>
+--- a/app/host/server/index.mjs
++++ b/app/host/server/index.mjs
+@@ -95,6 +95,7 @@
+ import { nativeUnloadPlan } from './storage-check.mjs';
+ import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
+ import { systemLocale } from './region.mjs';
++import { readMode as gfx803Mode, writeMode as setGfx803Mode } from './gfx803-mode.mjs';
+ import { createShellNotifier, DEFAULT_PORT, parsePortNotice, readShellPrefs, writeShellPrefs } from './shell-prefs.mjs';
+ import { findControl, createControl, componentsDirectory } from './control-runtime.mjs';
+ import { listEngines, changeEngine } from './engine-library.mjs';
+@@ -1747,6 +1748,11 @@
+     return token.length >= 32 && sameSecret(req.headers['x-strata-shutdown'], token);
+   };
+   // Which window the person is using: the page shows "Quit Strata" in browser mode only.
++  // strata-gfx803: the Performance / Normal choice for RX 400 / RX 500 cards
++  if (path === '/api/gfx803/mode' && method === 'GET') return json(res, 200, gfx803Mode());
++  if (path === '/api/gfx803/mode' && method === 'POST') {
++    try { return json(res, 200, setGfx803Mode((await readBody(req))?.mode)); } catch (e) { return error(res, 400, e.message); }
++  }
+   if (path === '/api/app/mode' && method === 'GET') return json(res, 200, appUi.state());
+   if (path === '/api/app/quit' && method === 'POST') {
+     // A web page cannot send this header without the browser asking the host first, and the host refuses pages that are not local (above).

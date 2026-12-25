@@ -25,7 +25,7 @@ export STRATA_DIST="$ROOT/host/dist"
 URL_HOST="$BIND"
 [ "$URL_HOST" = "0.0.0.0" ] && URL_HOST="127.0.0.1"
 URL="http://${URL_HOST}:${PORT}/"
-echo "Starting Strata 0.2.37 UI for AMD Polaris (gfx803) at ${URL}"
+echo "Starting Strata 0.2.42 UI for AMD Polaris (gfx803) at ${URL}"
 echo "Press Ctrl+C to stop."
 
 if [ "$NO_BROWSER" != "1" ] && command -v xdg-open >/dev/null 2>&1; then

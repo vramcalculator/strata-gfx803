@@ -1,0 +1,286 @@
+diff -ruN a/engine/cmake/backends/hip.cmake b/engine/cmake/backends/hip.cmake
+--- a/engine/cmake/backends/hip.cmake	2026-12-24 12:49:21.425358692 +0000
++++ b/engine/cmake/backends/hip.cmake	2026-12-24 23:45:08.980465930 +0000
+@@ -20,6 +20,9 @@
+   set(CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+   include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/include/strata/platform/hip_compat)
+   add_compile_definitions(STRATA_HIP_GFX906=1)
++  # nvcc includes cuda_runtime.h in every CUDA translation unit; clang's HIP mode does not, and several kernel headers
++  # use uint8_t / __forceinline__ before their own includes. Reproduce nvcc's implicit include for the compat build.
++  string(APPEND CMAKE_HIP_FLAGS " -include cstdint -include hip/hip_runtime.h")
+   message(STATUS "Strata: HIP (gfx906 compat) enabled, arch ${CMAKE_HIP_ARCHITECTURES}")
+   set(_strata_gpu_runtime_target CUDA::cudart)
+   set(_strata_gpu_blas_target CUDA::cublas)
+diff -ruN a/engine/cmake/strata_geometry.cmake b/engine/cmake/strata_geometry.cmake
+--- a/engine/cmake/strata_geometry.cmake	2026-12-24 12:49:21.426084718 +0000
++++ b/engine/cmake/strata_geometry.cmake	2026-12-24 23:45:08.980621348 +0000
+@@ -48,7 +48,7 @@
+ # RX 6700 XT with STRATA_RDNA23=1), and the compile-time-only 2048-wide reads (native_bf16.cu, verify_kernels.cu) ask it through their `fast` bits, so
+ # every other AMD card runs the text a build without the macro ran (0.1.75.1).  Metal / SYCL / CPU-only q4_lite builds keep it off
+ # (native_router.cu is CUDA/HIP-only: a Metal q4_lite build with the macro on failed to link, found by the final pass on 507f1b34b2).
+-if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
++if(NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite" AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906))
+   add_compile_definitions(STRATA_Q4_OPT=1)
+ endif()
+ # SpecMoEOff++ PLE batch reads (PleTable::issue_batch_raw / collect_batch_raw, the 256-row stack path of PleReader::issue): the q4_lite shape only,
+diff -ruN a/engine/cmake/strata_gpu_engine.cmake b/engine/cmake/strata_gpu_engine.cmake
+--- a/engine/cmake/strata_gpu_engine.cmake	2026-12-24 23:43:49.193578065 +0000
++++ b/engine/cmake/strata_gpu_engine.cmake	2026-12-24 23:45:08.980996264 +0000
+@@ -658,7 +658,7 @@
+   # strata-q36 wraps on its own.  Not on gfx906 (#3172, #3271): it calls cuBLAS entry points the wave64 compat layer does
+   # not map (cublasSgemm, cublasGemmStridedBatchedEx) and its kernels assume 32-lane warps; main() guards every use with
+   # STRATA_HAVE_QWEN35, so a gfx906 build links and runs the Qwen3.8 family, and `strata --families` says so
+-  if(NOT STRATA_HIP_GFX906)
++  if(TRUE) # gfx803 port: cublasGemmStridedBatchedEx mapped + strata_hip.h wave64 logical-warp shuffles
+   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
+   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
+diff -ruN a/engine/include/strata/core/pinned.hpp b/engine/include/strata/core/pinned.hpp
+--- a/engine/include/strata/core/pinned.hpp	2026-12-24 12:49:21.582476577 +0000
++++ b/engine/include/strata/core/pinned.hpp	2026-12-24 23:45:08.981326016 +0000
+@@ -90,6 +90,7 @@
+     PinnedArena(uint64_t bytes, ByNeed, const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                 uint64_t max_pinned_bytes = 0, const std::string& shared_file = {}, uint64_t shared_pack_hash = 0);
+     bool by_need = false;
++    bool hostalloc_arena = false;   // gfx803: the arena is hipHostMalloc memory (STRATA_ARENA_HOSTMALLOC=1), freed with cudaFreeHost
+     std::vector<std::pair<uint64_t, uint64_t>> pin_ranges;    ///< registered (offset, length), sorted by offset, page-rounded
+     std::vector<std::pair<uint64_t, uint64_t>> locked_ranges; ///< the holes locked resident (offset, length)
+     /// #285: reserve only; the caller registers the slices with register_slices(), on a thread, while its readers
+diff -ruN a/engine/include/strata/platform/hip_compat/cublas_v2.h b/engine/include/strata/platform/hip_compat/cublas_v2.h
+--- a/engine/include/strata/platform/hip_compat/cublas_v2.h	2026-12-24 12:49:21.613605800 +0000
++++ b/engine/include/strata/platform/hip_compat/cublas_v2.h	2026-12-24 23:45:08.981404162 +0000
+@@ -14,6 +14,7 @@
+ #define cublasSetStream hipblasSetStream
+ #define cublasSgemm hipblasSgemm
+ #define cublasGemmEx hipblasGemmEx
++#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
+ #define CUBLAS_OP_N HIPBLAS_OP_N
+ #define CUBLAS_OP_T HIPBLAS_OP_T
+ #define CUBLAS_GEMM_DEFAULT HIPBLAS_GEMM_DEFAULT
+diff -ruN a/engine/include/strata/platform/hip_compat/strata_hip.h b/engine/include/strata/platform/hip_compat/strata_hip.h
+--- a/engine/include/strata/platform/hip_compat/strata_hip.h	2026-12-24 12:49:21.614161649 +0000
++++ b/engine/include/strata/platform/hip_compat/strata_hip.h	2026-12-24 23:45:08.981467667 +0000
+@@ -30,6 +30,7 @@
+ #define cudaErrorMemoryAllocation hipErrorOutOfMemory
+ #define cudaErrorStreamCaptureUnsupported hipErrorStreamCaptureUnsupported
+ #define cudaErrorPeerAccessAlreadyEnabled hipErrorPeerAccessAlreadyEnabled
++#define cudaErrorInvalidValue hipErrorInvalidValue
+ #define cudaStream_t hipStream_t
+ #define cudaEvent_t hipEvent_t
+ #define cudaGraph_t hipGraph_t
+@@ -75,6 +76,7 @@
+ #define cudaDevAttrMaxSharedMemoryPerBlockOptin hipDeviceAttributeSharedMemPerBlockOptin
+ #define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
+ #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
++#define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+ 
+ // ---- runtime: functions ----------------------------------------------------------------------------------
+ #define cudaGetErrorString hipGetErrorString
+@@ -112,6 +114,7 @@
+ #define cudaMemcpy2DAsync hipMemcpy2DAsync
+ #define cudaMemset hipMemset
+ #define cudaMemsetAsync hipMemsetAsync
++#define cudaMemset2DAsync hipMemset2DAsync
+ // Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
+ // results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
+ // On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
+diff -ruN a/engine/src/core/dflash2.cpp b/engine/src/core/dflash2.cpp
+--- a/engine/src/core/dflash2.cpp	2026-12-24 12:49:22.911353645 +0000
++++ b/engine/src/core/dflash2.cpp	2026-12-25 00:25:39.324251358 +0000
+@@ -604,7 +604,7 @@
+     if (sel_row_dev == nullptr) return nullptr;
+     const int n = (sel_cap < 2064) ? sel_cap : 2064;
+     if (n <= 0) return nullptr;
+-#if defined(STRATA_USE_HIP)
++#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)   // the gfx906 / gfx803 compat shim has no mapping for the CUDA names
+     hipPointerAttribute_t at{};
+     const bool known = (hipPointerGetAttributes(&at, sel_row_dev) == cudaSuccess);
+     const int pdev = known ? (int) at.device : -1;
+diff -ruN a/engine/src/core/expert_source.cpp b/engine/src/core/expert_source.cpp
+--- a/engine/src/core/expert_source.cpp	2026-12-24 23:43:49.196958837 +0000
++++ b/engine/src/core/expert_source.cpp	2026-12-25 03:20:35.719079891 +0000
+@@ -4692,9 +4692,17 @@
+                                  "nothing placed\n");
+         }
+ #endif
++#if defined(__linux__)
++        if (pin && strata::core::page_cache_drop::enabled()) drop_file_cache();   // gfx803 (generate.cpp): also with STRATA_PIN_GUARD=0
++#endif
+         uint64_t ttm_pin_cap = 0;   // >0 on Linux HIP when AMDGPU ttm.pages_limit net of pinned host KV caps pinning (#11266)
+ #if defined(__linux__) && (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906))
+-        if (pin) {
++        // STRATA_PIN_GUARD=0 page-locks in one go as before, this cap included: a gfx803 host pins well past ttm.pages_limit,
++        // and there a part-registered complement's device alias is no host address, so the prompt path's copies from it crash
++        const char* const pin_guard_env = std::getenv("STRATA_PIN_GUARD");
++        const char* const ttm_cap_env = std::getenv("STRATA_TTM_PIN_CAP");   // 0: no cap (the gfx803 default, generate.cpp)
++        if (pin && !(pin_guard_env != nullptr && std::atoi(pin_guard_env) == 0) &&
++            !(ttm_cap_env != nullptr && std::atoi(ttm_cap_env) == 0)) {
+             const uint64_t ttm_pages = strata::core::hip_linux_read_ttm_pages_limit();
+             if (ttm_pages > 0) {
+                 const uint64_t kv_pinned = strata::core::hip_ttm_kv_pinned_bytes().load(std::memory_order_relaxed);
+@@ -5017,6 +5025,11 @@
+             if (done % 4 == 0 && direct_.empty() && maps_.empty() && !unmapped_) (void) VirtualUnlock((LPVOID) base_, (SIZE_T) mapped_bytes_);
+             if (done % 4 == 0 && direct_.empty()) for (const Map& m : maps_) if (!m.closed) (void) VirtualUnlock((LPVOID) m.base, (SIZE_T) m.bytes);
+ #endif
++#if defined(__linux__)
++            // gfx803 (generate.cpp): the GGUF read in place is a second copy of what is in the complement; with it cached a 16 GB PC has so
++            // little free memory that the kernel's reclaim / compaction holds the card's queues for 30-40 s right after the load
++            if (done % 4 == 0 && strata::core::page_cache_drop::enabled()) drop_file_cache();
++#endif
+             if (done % 8 == 0 || done == n_layers_)
+                 std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
+                              (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+@@ -5145,6 +5158,11 @@
+                     }
+                     if (failed.load()) break;
+                     const int64_t done = layers_done.fetch_add(1) + 1;
++#if defined(__linux__)
++                    // gfx803 (generate.cpp): the GGUF read in place is a second copy of what is in the complement; with it cached a 16 GB PC has so
++                    // little free memory that the kernel's reclaim / compaction holds the card's queues for 30-40 s right after the load
++                    if (done % 4 == 0 && strata::core::page_cache_drop::enabled()) drop_file_cache();
++#endif
+                     if (done % 8 == 0 || done == n_layers_)
+                         std::fprintf(stderr, "FileExpertSource: copied cache complement through layer %lld/%lld (%.2f GiB, %.0f s)\n",
+                                      (long long) done, (long long) n_layers_, (double) copied.load() / 1073741824.0,
+diff -ruN a/engine/src/core/pinned.cu b/engine/src/core/pinned.cu
+--- a/engine/src/core/pinned.cu	2026-12-24 23:43:49.197537567 +0000
++++ b/engine/src/core/pinned.cu	2026-12-24 23:45:08.981677266 +0000
+@@ -1126,6 +1126,34 @@
+         }
+     }
+ #endif
++    bool hostalloc_refused = false;   // gfx803: STRATA_ARENA_HOSTMALLOC=1 asked for, the driver refused it
++#if defined(STRATA_HIP_GFX906)
++    // gfx803 (40-bit GPU VA): memory mapped by the process and then cudaHostRegister'ed gets a different GPU-side
++    // address, and the runtime crashes copying from it (by either address). Memory the runtime allocates itself sits
++    // low enough to share one address with the GPU and copies by DMA (5.5 GB/s measured in 1.25 MiB copies).
++    // Opt-in: STRATA_ARENA_HOSTMALLOC=1. If the driver refuses (its pinned limit per process is ~13.25 GiB on the
++    // tested RX 580), the arena falls back to an mmap arena that is NOT registered, as with STRATA_ARENA_PIN_GIB=none:
++    // registering it would crash on gfx8.
++    if (shared_file.empty()) {
++        const char* hm = std::getenv("STRATA_ARENA_HOSTMALLOC");
++        if (hm != nullptr && hm[0] == '1') {
++            void* hp = nullptr;
++            if (cudaHostAlloc(&hp, (size_t) bytes, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess && hp != nullptr) {
++                base = hp;
++                backing = PageBacking::NormalPages;
++                mapping_base = nullptr;
++                mapping_bytes = 0;
++                registered_bytes = bytes;
++                slice_bytes = 0;
++                hostalloc_arena = true;
++                note = "hipHostMalloc arena (STRATA_ARENA_HOSTMALLOC=1, gfx803 DMA path); " + note;
++                return;
++            }
++            (void) cudaGetLastError();
++            hostalloc_refused = true;   // reserve() below rewrites note: the reason is added in the no-register branch
++        }
++    }
++#endif
+     base = reserve(bytes, backing, note, shared_file, shared_pack_hash, mapping_base, mapping_bytes,
+                       /*numa_placeable=*/true);
+     if (!shared_file.empty() && base != nullptr && mapping_base != nullptr)
+@@ -1148,7 +1176,7 @@
+ #endif
+     // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
+     // that has already been faulted in page by page is far more expensive to register and may fail outright.
+-    if (base && arena_no_register()) {
++    if (base && (arena_no_register() || hostalloc_refused)) {
+         // 153-igpu (UMA mode): nothing is registered; the whole arena stays resident through the working-set lock instead
+         slice_bytes = 1;   // "sliced" with no slice registered: the destructor unlocks from offset registered_bytes (0)
+         const char* env = std::getenv("STRATA_ARENA_LOCK");
+@@ -1176,7 +1204,11 @@
+             note = "arena lock disabled (STRATA_ARENA_LOCK=0); " + note;
+         }
+ #endif
+-        note = "NOT registered with the GPU driver (integrated GPU, UMA mode; STRATA_ARENA_PIN_GIB=0 registers it); " + note;
++        if (hostalloc_refused)
++            note = "hipHostMalloc arena refused (STRATA_ARENA_HOSTMALLOC=1, over the driver's pinned limit?): mmap arena, NOT "
++                   "registered with the GPU driver (gfx803); " + note;
++        else
++            note = "NOT registered with the GPU driver (integrated GPU, UMA mode; STRATA_ARENA_PIN_GIB=0 registers it); " + note;
+         return;
+     }
+     if (base) {
+@@ -1491,6 +1523,11 @@
+         mapping_bytes = 0;
+         return;
+     }
++    if (base && hostalloc_arena) {
++        (void) cudaFreeHost(base);
++        base = nullptr;
++        return;
++    }
+     if (base && by_need) {
+         for (const auto& r : locked_ranges) strata::platform::unlock_resident((uint8_t*) base + r.first, r.second);
+         for (const auto& r : pin_ranges) pin_unregister((uint8_t*) base + r.first);
+diff -ruN a/engine/src/core/verify.cpp b/engine/src/core/verify.cpp
+--- a/engine/src/core/verify.cpp	2026-12-24 23:43:49.198079375 +0000
++++ b/engine/src/core/verify.cpp	2026-12-24 23:45:08.983409592 +0000
+@@ -4,10 +4,8 @@
+ #endif
+ // src/core/verify.cpp - see include/strata/core/verify.hpp.
+ // HostGraphLaunch (the graph launched by the calling thread, or by a helper thread so this one can serve the doorbells):
+-// CUDA builds and non-gfx906 HIP builds (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
+-#if !defined(STRATA_HIP_GFX906)
++// CUDA and HIP builds including gfx906/gfx803 compat (STRATA_VERIFY_ASYNC_LAUNCH=1 launches from a helper thread; STRATA_LAUNCH_PROBE=1 logs the launch timing).
+ #define STRATA_VERIFY_HGL 1
+-#endif
+ #include "strata/core/batch_rows.hpp"
+ #include "strata/core/per_device_flag.hpp"
+ #include "strata/core/sm75_series.hpp"
+@@ -4542,7 +4540,7 @@
+                 bool gate_quantized = false;
+                 if (!qsa_gated_q8_done && !qsa_fused_gq) {
+                     if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+-#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
++#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                     // QIL can produce a second layout; LoRA consumers still need the FP32 buffer.
+                     static const bool explicit_qil = std::getenv("STRATA_QIL") != nullptr;
+                     if (!explicit_qil && native_qsa_enabled()
+diff -ruN a/engine/src/inkling2/hip/ink_hip_common.hip.h b/engine/src/inkling2/hip/ink_hip_common.hip.h
+--- a/engine/src/inkling2/hip/ink_hip_common.hip.h	2026-12-24 12:49:23.780332954 +0000
++++ b/engine/src/inkling2/hip/ink_hip_common.hip.h	2026-12-24 23:45:08.983626035 +0000
+@@ -142,7 +142,14 @@
+ }
+ 
+ __device__ __forceinline__ float fdot2_f32(uint32_t a, uint32_t b, float c) {
++#if defined(__gfx803__)
++    const hv2 ha = __builtin_bit_cast(hv2, a);
++    const hv2 hb = __builtin_bit_cast(hv2, b);
++    return c + static_cast<float>(ha[0]) * static_cast<float>(hb[0]) +
++               static_cast<float>(ha[1]) * static_cast<float>(hb[1]);
++#else
+     return __builtin_amdgcn_fdot2(__builtin_bit_cast(hv2, a), __builtin_bit_cast(hv2, b), c, false);
++#endif
+ }
+ 
+ __device__ __forceinline__ int sdot4_i32(int a, int b, int c) {
+diff -ruN a/engine/src/program/generate.cpp b/engine/src/program/generate.cpp
+--- a/engine/src/program/generate.cpp	2026-12-24 23:43:49.214618135 +0000
++++ b/engine/src/program/generate.cpp	2026-12-25 03:20:35.724539157 +0000
+@@ -1776,7 +1776,7 @@
+                  "  --deterministic      (or STRATA_DETERMINISTIC=1; off by default) the same prompt and settings give the\n"
+                  "                       same answer on every run: every missed expert is computed on the GPU (--pcie-frac 1\n"
+                  "                       when you give none) and the prompt does not use CPU experts\n"
+-                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3% slower with the model mostly cached\n"
++                 "                       (STRATA_PREFILL_CPU_SHARE=0). Decode about 3%% slower with the model mostly cached\n"
+                  "  --gpu-stages         R0.9: capture the layer as three graphs (mixer / ffn+router / post)\n"
+                  "                       and time them from OUTSIDE the capture.  The per-stage table on the\n"
+                  "                       real graph that --stage-timing cannot give.  Prints and exits.\n"
+@@ -5759,6 +5759,15 @@
+                                      "STRATA_GR_RDNA)\n", p.gcnArchName);
+         }
+     }
++#elif defined(STRATA_HIP_GFX906)
++    {   // gfx803 (Polaris) page-locks well past ttm.pages_limit, and a part-registered expert complement crashes its prompt path: no cap
++        // (expert_source.cpp).  The RDNA2 preset above is not taken here: measured on an RX 580 through the server, it was no faster.
++        cudaDeviceProp p{};
++        if (cudaGetDeviceProperties(&p, primary_device) == cudaSuccess && std::strncmp(p.gcnArchName, "gfx803", 6) == 0) {
++            setenv("STRATA_TTM_PIN_CAP", "0", 0);
++            strata::core::arena_cache_drop_flag().store(true, std::memory_order_relaxed);   // STRATA_NO_ARENA_CACHE_DROP=1 turns it off
++        }
++    }
+ #endif
+     // parking with --layer-split saves every stage (SavedConversation::stage_images)
+     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default

@@ -1,6 +1,6 @@
 # strata-gfx803: Multi-Model Strata + Official Web UI on AMD Polaris (RX 470 / 480 / 570 / 580 / 590)
 
-Run [Strata](https://github.com/Niko1221/Strata), the hot-expert MoE inference engine **and its official `0.2.37` web UI**, on an **AMD Radeon RX 580 8 GB**:
+Run [Strata](https://github.com/Niko1221/Strata), the hot-expert MoE inference engine **and its official web UI (now `0.2.42`)**, on an **AMD Radeon RX 580 8 GB**:
 a card that Ubuntu's ROCm 7.1 refuses and that Strata does not list. Live-verified with **Qwen 4 35B-A3B**,
 **Inkling 2 Mini**, and **Qwen 3.8 Flash-Next** (community verified by `@lazyprogrammerio`), plus an experimental `gfx803` binary for **Qwen 3.6 35B-A3B**.
 
@@ -10,10 +10,97 @@ Sapphire Nitro+ RX 580 8 GB (GDDR5, PCIe 3.0 x16), Ubuntu 26.04. Write-up:
 [Qwen 4 35B on RX 580](https://vramcalculator.com/qwen-4-35b-rx-580-8gb/).
 
 All CLI benchmark figures below are medians of 3 fresh starts on the current patch (unless marked as single runs), 256 new tokens,
-`--kv int8 --prefill 4096`, `STRATA_ARENA_PIN_GIB=none`. Raw logs: `results/0237-native/` (v0.5.0 Strata 0.2.37 + UI),
+`--kv int8 --prefill 4096`, `STRATA_ARENA_PIN_GIB=none`. Raw logs: `results/0242-native/` (v0.6.0), `results/0237-native/` (v0.5.0 Strata 0.2.37 + UI),
 `results/0236-ui/` (v0.4.0 official web UI), `results/0235-native/` (v0.2.35 multi-model),
 `results/0232-native/` (v0.2.32 native + `#8332` `HostGraphLaunch`),
 `results/0230-native/` (v0.2.30 native), `results/gsq-rco-iq3s/` (v0.2.29) and `results/v2-bench/` (v0.2.28).
+
+## What is new in `v0.6.0`: Strata `v0.2.42` and kernels written for Polaris
+
+- **Prompts are read faster.** On the same prompts, a 6,000-token prompt starts answering in 23 to 24 seconds. `v0.5.0` took 31 to 34 seconds on the same PC. An 8,000-token prompt reads at about 302 tok/s.
+- **A Performance / Normal choice**, in the interface and in the terminal.
+- **A PCIe link script.** Some cards stay at the slowest link speed for a whole run. `pcie-link-lock.sh` shows it and fixes it.
+- **Inkling 2 Mini starts on other PCs.** Earlier downloads lacked one library it needs.
+- **Reply speed is not higher than `v0.5.0`.** The gain is in prompt reading.
+
+### What improved and what did not
+
+| | `v0.5.0` | `v0.6.0` | |
+|---|---:|---:|---|
+| 1,000-token prompt, wait for the first word | 6.5 to 7.1 s | 4.5 s | **Improved** |
+| 2,000-token prompt | 11.3 to 12.6 s | 8.4 to 9.7 s | **Improved** |
+| 6,000-token prompt | 31.2 to 34.3 s | 23.3 to 23.8 s | **Improved** |
+| Inkling 2 Mini on other PCs | could fail to start | starts | **Fixed** |
+| Reply speed, Qwen 4 | 28.7 tok/s | 27.2 and 30.7 tok/s | Not improved |
+| Reply speed, Inkling 2 Mini | 5.9 tok/s | 5.7 to 6.2 tok/s | Not improved |
+| Reading pictures | on the CPU | on the CPU, 14 to 97 s each in OpenCode | Not improved |
+
+Same PC for both versions, and the same prompts for the Qwen 4 rows. The Qwen 4 rows were run with `STRATA_HC_Q8` off. Turning it on, as Performance does, made replies about 10% faster in our runs inside `v0.6.0`.
+
+**OpenCode session with the Performance settings** (98K context, MTP and picture reading on; the job was a 3D calculator video in Blender):
+
+| Requests | Tokens written | Reply speed | Prompt reading | Largest prompt | Errors |
+|---:|---:|---:|---:|---:|---:|
+| 35 | 53,404 | 30.7 tok/s | 231 to 284 tok/s | 64,439 tokens | 0 |
+
+Our `v0.5.0` OpenCode session ran at 30.2 tok/s on a different job, so replies are about the same there too.
+
+Numbers and method: [results/0242-native/SUMMARY.md](results/0242-native/SUMMARY.md).
+
+### Performance or Normal
+
+| Mode | What it does |
+|---|---|
+| **Performance** (default) | Turns on all our kernels, plus one setting that stores a group of weights in 8 bits instead of 16 (`STRATA_HC_Q8`). Fastest. Some answers can differ slightly. |
+| **Normal** | Stock Strata, without our kernels or that setting. Prompts take longer to read. |
+
+The mode is for Qwen 4. It applies the next time the model starts.
+
+### Start with the interface
+
+```sh
+curl -LO https://github.com/vramcalculator/strata-gfx803/releases/download/v0.6.0/strata-v0.2.42-gfx803-linux-x86_64.tar.gz
+tar -xzf strata-v0.2.42-gfx803-linux-x86_64.tar.gz
+cd strata-v0.2.42-gfx803
+./start-strata-ui.sh
+```
+
+The interface opens at `http://127.0.0.1:8791/`. The mode button is at the top of the page. Load the model again after changing it.
+
+To use it from another device on your network: `STRATA_BIND=0.0.0.0 STRATA_NO_BROWSER=1 ./start-strata-ui.sh`, then open `http://<pc-ip>:8791/`.
+
+### Choose the mode in the terminal
+
+Everything below runs inside the `runtime` folder. Setup steps are in [Terminal quick start](#terminal-quick-start-qwen-4-35b).
+
+```sh
+# this run only
+STRATA_GFX803_MODE=normal ./run-strata.sh ...
+STRATA_GFX803_MODE=performance ./run-strata.sh ...
+
+# every start from now on (the interface shows the same choice)
+echo normal > ../speed-mode
+rm ../speed-mode          # back to performance
+```
+
+`STRATA_GFX803_MODE` wins over the `speed-mode` file. To test one part alone, set it to `0` or `1`; this wins over the mode:
+
+| Variable | What it switches |
+|---|---|
+| `STRATA_GFX803_GEMM` | 16-bit matrix kernels |
+| `STRATA_GFX803_I8` | int8 expert kernels |
+| `STRATA_GFX803_ATTN` | one-pass prompt attention (needs `--kv int8`) |
+| `STRATA_HC_Q8` | 8-bit storage for one group of weights; can change answers |
+
+### Check the PCIe link
+
+```sh
+./pcie-link-lock.sh status       # from the main folder, no root needed
+sudo ./pcie-link-lock.sh on      # hold full speed until a restart
+sudo ./pcie-link-lock.sh off     # back to automatic
+```
+
+If `status` shows 2.5 GT/s while a model is answering, prompts and replies are slower than they should be.
 
 ## What is new in `v0.5.0`: Strata `v0.2.37` (`strata 0.1.89` + Control `0.1.89` + Official Web UI)
 
@@ -55,17 +142,6 @@ On systems with 32 GB+ RAM (headless RX 580 8 GB, ~22 GB RAM used at 512K), `@la
 Notes: bump `--prefill` to `4096` to keep prefill throughput up at long context, and keep `--vram-reserve-mib 0` for headless cards only (use `576` if a desktop compositor shares the GPU).
 
 - **Note on upstream Strata `v0.2.38`:** `v0.2.38` made zero changes to Qwen 4, Qwen 3.6, Inkling, Flash-Next, or Vision (it only added `strata-glimmer` for dense 30B Muse-Glimmer 1.5, which is Wave32-only and spills ~45 to 50% of its dense FFN to CPU on 8 GB VRAM). Release `v0.5.0` is already current on every engine Polaris `gfx803` can run.
-- **3-Command Quick Start (Official Strata 0.2.37 Web UI, Zero Dependencies):**
-
-```sh
-# 1. Download and extract the all-in-one 297 MB Linux bundle (UI + Control 0.1.89 + Node + ROCm 10.1 + Polaris engines)
-curl -LO https://github.com/vramcalculator/strata-gfx803/releases/download/v0.5.0/strata-v0.2.37-gfx803-linux-x86_64.tar.gz
-tar -xzf strata-v0.2.37-gfx803-linux-x86_64.tar.gz
-cd strata-v0.2.37-gfx803
-
-# 2. Launch the official Strata 0.2.37 web UI (opens http://127.0.0.1:8791/ automatically)
-./start-strata-ui.sh
-```
 
 ## What is new in `v0.4.0`: Official Strata `0.2.36` Web UI + Control `0.1.87` for AMD Polaris
 
@@ -74,20 +150,6 @@ No terminal commands, no Docker, no system ROCm, and no host Node.js or Python i
 ![Strata 0.2.36 Monitor showing AMD Radeon RX 580 8 GB running Qwen 4 35B-A3B at 27.7 tok/s](results/0236-ui/ui-monitor-rx580.png)
 
 ![Strata 0.2.36 Chat UI streaming Qwen 4 35B-A3B GSQ-RCO-IQ3_S on RX 580 8 GB](results/0236-ui/ui-chat-rx580.png)
-
-### 3-Command Quick Start (Official Strata Web UI, Zero Dependencies)
-
-```sh
-# 1. Download and extract the all-in-one 288 MB Linux bundle (UI + Control + Node + ROCm 10.1 + 4 Polaris engines)
-curl -LO https://github.com/vramcalculator/strata-gfx803/releases/download/v0.4.0/strata-v0.2.36-gfx803-linux-x86_64.tar.gz
-tar -xzf strata-v0.2.36-gfx803-linux-x86_64.tar.gz
-cd strata-v0.2.36-gfx803
-
-# 2. Launch the official Strata 0.2.36 web UI (opens http://127.0.0.1:8791/ automatically)
-./start-strata-ui.sh
-```
-
-Already downloaded `v0.3.0` (`runtime/`)? Grab the **139 MB** UI-only add-on (`strata-v0.2.36-gfx803-ui-addon-linux-x86_64.tar.gz`) and extract it beside your existing `runtime/` folder.
 
 - **Headless / LAN access (recommended on 16 GB RAM PCs):** running a local browser and desktop compositor on the same 8 GB / 16 GB box eats ~2 to 4 GB RAM + VRAM. Start headless with `STRATA_BIND=0.0.0.0 STRATA_NO_BROWSER=1 ./start-strata-ui.sh` and open `http://<pc-ip>:8791/` from another device on your LAN (or lower Qwen 4 context from `128K` to `32K` in the UI's model settings when running locally on 16 GB RAM).
 - **Verified live on RX 580 8 GB + i5-6600 + 16 GB RAM (`results/0236-ui/SUMMARY.md`):**
@@ -123,11 +185,11 @@ One unified patch (`patches/strata-v0.2.35-gfx803.patch`, 13 files, +67 / -12 li
   - **4,096-token pelican SVG stress run** (`--spec 4 --lookup-max-t 12 --lookup-chain 2 --temperature 0.3`, `STRATA_VERIFY_ASYNC_LAUNCH=1`): completed cleanly (`rc=0`, **30.68 tok/s**, 1,363 rounds, 0 hangs).
   - **Zero-overhead default:** leaving `STRATA_VERIFY_ASYNC_LAUNCH` unset keeps synchronous `hipGraphLaunch`; set `STRATA_VERIFY_ASYNC_LAUNCH=1` if you hit verify-window `#267` hangs on long thinking or wide lookup windows.
 
-## Quick Start (No Docker, Any Modern Linux): Standalone Universal Bundle (150 MB)
+## Terminal quick start: Qwen 4 35B
 
-**Linux only (no Windows support).** **Tested on AMD Radeon RX 580 8 GB (single GPU) and 2x RX 590 8 GB (dual GPU, community verified by [@Tttp7k](https://x.com/Tttp7k/status/2132567501611602168))**; other 8 GB Polaris cards (RX 480 / 570 8 GB) share `gfx803`, while **4 GB cards (RX 470 / 570 4 GB) are untested and likely too small for Qwen 4 35B**.
+**Linux only.** Tested on an RX 580 8 GB and, by a card owner, on 2x RX 590 8 GB ([@Tttp7k](https://x.com/Tttp7k/status/2132567501611602168)). Other 8 GB Polaris cards use the same `gfx803` code. **4 GB cards are untested and likely too small for Qwen 4 35B.**
 
-You do not need Docker, a system ROCm install, or Ubuntu 26.04. Release `v0.3.0` bundles **Strata `v0.2.35`** (`strata 0.1.85`, `strata-inkling 0.1.83`, `strata-q36 0.1.85`, `strata-flash-next 0.1.85`, `strata-vision`), `draft_vocab_en.bin`, the **332 MB** `gfx803` ROCm runtime, and a **7.6 MB** bundled `ld-linux` + C/C++ runtime (`lib/sys/`), verified with **zero host library dependencies** (`--inhibit-cache`) so one archive works across Ubuntu 22.04 / 24.04 / 26.04, Linux Mint, Debian 12, Fedora, Arch, and openSUSE Tumbleweed.
+The download includes the interface, the engines, ROCm, Python and the preparation tools. You do not need Docker, a ROCm install, git or your own Python.
 
 ### Requirements
 
@@ -137,53 +199,46 @@ You do not need Docker, a system ROCm install, or Ubuntu 26.04. Release `v0.3.0`
 | GPU | **Tested on RX 580 8 GB (1x) and RX 590 8 GB (2x, `--layer-split auto`).** Other 8 GB Polaris cards share `gfx803`; **4 GB cards are untested and likely too small.** |
 | Kernel & Driver | Stock Linux `amdgpu` + `kfd` drivers (`/dev/kfd` and `/dev/dri/renderD128` accessible; user in `render` and `video` groups). **No Docker and no system ROCm install needed.** |
 | System RAM | 16 GB minimum (for Qwen 4 35B / Inkling 2 Mini); 32 GB+ recommended (64 GB+ for Flash-Next) |
-| Prep & Server Tools | `git`, `python3` (`python3-regex`, `python3-pil`, `huggingface-hub` for download) |
+| Disk | About 40 GB for the two model files, plus room for the prepared copy |
 
-### Extract to First Answer (5-Minute Quick Start: Qwen 4 35B-A3B)
+### From download to first answer
 
 ```sh
-# 1. Download and extract the standalone 150 MB multi-model runtime (no Docker)
-curl -LO https://github.com/vramcalculator/strata-gfx803/releases/download/v0.3.0/strata-v0.2.35-gfx803-linux-x86_64.tar.gz
-tar -xzf strata-v0.2.35-gfx803-linux-x86_64.tar.gz
-cd strata-v0.2.35-gfx803-linux-x86_64
+# 1. Download and unpack, then work inside the runtime folder
+curl -LO https://github.com/vramcalculator/strata-gfx803/releases/download/v0.6.0/strata-v0.2.42-gfx803-linux-x86_64.tar.gz
+tar -xzf strata-v0.2.42-gfx803-linux-x86_64.tar.gz
+cd strata-v0.2.42-gfx803/runtime
 ./run-strata.sh --version
-./run-strata-inkling.sh --version
 
-# 2. Fetch Strata v0.2.35 Python helper scripts (pack + MTP prep + OpenAI server)
-git clone --depth 1 --branch v0.2.35 https://github.com/Niko1221/Strata.git strata-tools
-
-# 3. Download ISTA DASLab GSQ-RCO IQ3_S (16.61 GB) + Q8_0 n-gram table (21.76 GB)
+# 2. Download the model (16.6 GB) and its word table (21.8 GB)
 mkdir -p models q4
-hf download ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF \
-  Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
-  ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
-  --local-dir models
+HF=https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/resolve/main
+curl -L -C - -o models/qwen4-iq3s.gguf $HF/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf
+curl -L -C - -o models/ngram-q8.gguf $HF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
 
-# 4. Prepare the Strata pack, expert profile, and built-in blk.40 MTP layer (once)
-python3 strata-tools/terminal/tools/qwen4_split_gguf.py \
-  --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --out q4/trunk40.gguf
-python3 strata-tools/terminal/tools/iq_pack.py \
-  --gguf q4/trunk40.gguf --out q4/pack --compat-bf16
-python3 strata-tools/terminal/tools/make_profile.py \
-  --no-base --n-layer 40 --n-expert 256 --out q4/expert-profile.bin
-python3 strata-tools/terminal/tools/qwen4_mtp_rt.py \
-  --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf --out q4/mtp-rt-blk40 --experts native
+# 3. Prepare it (once)
+PY=../control/python/bin/python3; T=../control/tools
+$PY $T/qwen4_split_gguf.py --gguf models/qwen4-iq3s.gguf --out q4/trunk40.gguf
+$PY $T/iq_pack.py --gguf q4/trunk40.gguf --out q4/pack --compat-bf16
+$PY $T/make_profile.py --no-base --n-layer 40 --n-expert 256 --out q4/expert-profile.bin
+$PY $T/qwen4_mtp_rt.py --gguf models/qwen4-iq3s.gguf --out q4/mtp-rt-blk40 --experts native
 
-# 5. Tokenize a prompt and get your first answer with the tested 16 GB RAM + DMA flags
-python3 -c "import sys; sys.path.insert(0, 'strata-tools/terminal/tools'); \
-  from strata_tokenizer import Tokenizer; tk = Tokenizer.from_gguf('q4/trunk40.gguf'); \
-  open('q4/prompt.txt', 'w').write(','.join(map(str, tk.encode('The capital of France is Paris. The capital of Italy is'))))"
+# 4. Turn a prompt into tokens
+$PY -c "import sys; sys.path.insert(0, '$T'); from strata_tokenizer import Tokenizer; \
+tk = Tokenizer.from_gguf('q4/trunk40.gguf'); \
+open('q4/prompt.txt', 'w').write(','.join(map(str, tk.encode('The capital of France is Paris. The capital of Italy is'))))"
 
-STRATA_ARENA_PIN_GIB=none STRATA_ARENA_LOCK=0 STRATA_PIN_GUARD=0 \
-STRATA_RESIDENT_HEADROOM_GIB=1.5 STRATA_WATCHDOG_S=180 \
+# 5. Run it. Put STRATA_GFX803_MODE=normal in front for stock Strata
 ./run-strata.sh \
   --pack q4/pack --native q4/trunk40.gguf --native-dense-gguf q4/trunk40.gguf \
-  --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --ple-gguf models/ngram-q8.gguf \
   --expert-profile q4/expert-profile.bin --expert-cache auto \
   --resident-experts --mtp q4/mtp-rt-blk40 --mtp-draft-vocab data/draft_vocab_en.bin \
-  --spec 3 --spec-min-p 0.5 --kv int8 --prefill 2048 --max-context 98304 \
+  --spec 3 --spec-min-p 0.5 --kv int8 --prefill 2048 --max-context 32768 \
   --vram-reserve-mib 576 --tokens-file q4/prompt.txt --max-new 64
 ```
+
+The launcher already sets the memory options a 16 GB PC needs. For an OpenAI-compatible server, see [docs/SERVE.md](docs/SERVE.md).
 
 ### Quick Start: Inkling 2 Mini (`.strata` v1.1, Zero Prep Needed)
 
@@ -233,9 +288,8 @@ A card owner reported this in a YouTube comment (25 December 2026) on an **RX 58
 |---|---:|---:|---:|---:|
 | Qwen 4 35B-A3B Unbound, `IQ3_S` | 128K | **~285 tok/s** | ~33 tok/s | **~44 tok/s** |
 
-**These are not the kernels in our releases.** The owner had new RX 580 kernels written for the card with Claude and credits them for the prefill
-gain. For scale, `v0.5.0` read an 8K prompt at 227 tok/s on our i5-6600 box, with a different prompt, model file and CPU. The kernel code and
-the Strata version were not shared, so we have not reproduced it.
+The owner has since shared the kernels in [issue #2](https://github.com/vramcalculator/strata-gfx803/issues/2). The one-pass attention kernel from there is part of `v0.6.0`. We have not
+reproduced this exact run: the CPU, model file and prompt are different from ours.
 
 ## Headline: ISTA GSQ-RCO IQ3_S + built-in MTP on Strata v0.2.29 (24.8 to 28.8 tok/s)
 
@@ -414,6 +468,8 @@ context. Configs, stability rules (free VRAM floor and watchdog), commands and m
 
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and contributors (MIT).
 - gfx803 ROCm runtime and rocBLAS patches: [Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803).
+- One-pass prompt attention kernel, and the diagnosis of the PCIe link problem (`v0.6.0`): [Max-Korinek](https://github.com/Max-Korinek), shared in [issue #2](https://github.com/vramcalculator/strata-gfx803/issues/2) (MIT).
+- Base of the 16-bit matrix kernels and the gfx8 SDMA patch (`v0.6.0`): [spy1134/rocm-gfx803](https://github.com/spy1134/rocm-gfx803) (MIT).
 - OpenAI server `usage()` fix, initial `docs/SERVE.md`, and independent RX 580 `v0.2.29` confirmation (`UD-IQ4_XS` + MTP at `31.5` engine / `26.9` wall tok/s): [@alexinthesky](https://github.com/alexinthesky) (PR #1).
 - Independent dual-Polaris (`2x RX 590 8 GB`) and openSUSE Tumbleweed confirmation on `v0.1.0` (`UD-Q4_K_XL` at `38.4` tok/s decode / `306` tok/s prefill with `--layer-split auto`): [@Tttp7k](https://x.com/Tttp7k/status/2132567501611602168).
 - Independent RX 580 8 GB + 64 GB DDR5 confirmation of **Qwen 3.8 Flash-Next `IQ3_XXS`** (`100 tok/s` prefill, `17 tok/s` decode, `44 GB` RAM) and 172K-context Qwen 4 + vision runs on `Niko1221/Strata#8332`: [@lazyprogrammerio](https://github.com/lazyprogrammerio).
@@ -427,5 +483,6 @@ context. Configs, stability rules (free VRAM floor and watchdog), commands and m
 - Results and documentation (`results/`, `docs/`, this README's text): CC BY 4.0, see `LICENSE-CC-BY-4.0.md`. Credit
   "VRAMCalculator.com" with a link to https://vramcalculator.com/.
 - The patch (`patches/`) modifies Strata and stays under Strata's license.
+- `patches/strata-v0.2.42-gfx803-kernels.patch` also contains MIT code by Max-Korinek and spy1134; see `patches/THIRD-PARTY-LICENSES.txt`.
 
 Copyright (c) 2026 VRAMCalculator.com. See `NOTICE`.

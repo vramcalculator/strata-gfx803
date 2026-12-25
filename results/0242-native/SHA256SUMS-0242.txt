@@ -1,0 +1,1 @@
+ebbcb364cdf78b0763456091cb9f02ee3bceeb6a12abc451cad7cf0bbd38167b  strata-v0.2.42-gfx803-linux-x86_64.tar.gz

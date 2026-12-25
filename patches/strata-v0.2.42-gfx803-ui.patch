@@ -1,0 +1,224 @@
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/setup.py b/terminal/setup.py
+--- a/terminal/setup.py	2026-12-24 23:43:49.223897295 +0000
++++ b/terminal/setup.py	2026-12-24 23:45:08.993409442 +0000
+@@ -5050,7 +5050,7 @@
+ # The Instinct MI50 / MI60 / Radeon VII (gfx906) also runs, from a source build on a system ROCm 6.x (the last line
+ # with gfx906 libraries; AMD's wheels hold 7.x families only): setup lists the card but does not drive that build
+ # (docs/AMD_HIP.md, the gfx906 section).
+-AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906") \
++AMD_ARCHS = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx906", "gfx803") \
+             + (("gfx1103",) if GFX1103_OPT_IN else ()) + (("gfx1150",) if GFX1150_OPT_IN else ()) \
+             + (("gfx1152",) if GFX1152_OPT_IN else ())
+ # The exact (bit-identical) speed switches the engine turns on by default on gfx1151 (src/core/arch_defaults.cpp), less
+@@ -5094,13 +5094,15 @@
+              "gfx1150": "AMD Radeon 890M / 880M (Ryzen AI 300, Strix Point, gfx1150)",
+              "gfx1152": "AMD Radeon 860M / 840M (Ryzen AI 300, Krackan Point, gfx1152)",
+              "gfx1103": "AMD Radeon 780M / 760M / 740M (Ryzen 7040 / 8040, Phoenix / Hawk Point, gfx1103)",
+-             "gfx906": "AMD Instinct MI50 / MI60 / Radeon VII (gfx906)"}
++             "gfx906": "AMD Instinct MI50 / MI60 / Radeon VII (gfx906)",
++             "gfx803": "AMD Radeon RX 470 / 480 / 570 / 580 / 590 (Polaris, gfx803)"}
+ AMD_CARDS = ("the RX 7900 XT / XTX (gfx1100), RX 7800 XT / 7700 XT (gfx1101), RX 9060 XT (gfx1200) and "
+              "RX 9070 / 9070 XT / Radeon AI PRO R9700 (gfx1201), and the RX 6800 / 6900 series (gfx1030) and RX 6700 XT "
+              "(gfx1031, #524), and the RX 7600 / 7600 XT (gfx1102, one run reported, #942), and the RX 6600 / 6600 XT / 6650 XT "
+              "(gfx1032), all unvalidated, and the Ryzen AI Max \"Strix Halo\" APU (Radeon 8060S / 8050S / 8040S, "
+              "gfx1151: experimental, docs/STRIX_HALO.md), and the Ryzen AI 300 \"Krackan Point\" APU (Radeon 860M / 840M, "
+-             "gfx1152: its matrix-core kernels are the gfx1151 ones, unvalidated on one, docs/AMD_HIP.md), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
++             "gfx1152: its matrix-core kernels are the gfx1151 ones, unvalidated on one, docs/AMD_HIP.md), the RX 470 / 480 / 570 / 580 / 590 (Polaris, gfx803: "
++             "community gfx803 build), and the Instinct MI50 / MI60 / Radeon VII (gfx906: "
+              "source build on a system ROCm 6.x, setup does not drive it, docs/AMD_HIP.md)")
+ 
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/strata_control/drafting.py b/terminal/strata_control/drafting.py
+--- a/terminal/strata_control/drafting.py	2026-12-24 23:43:49.225325454 +0000
++++ b/terminal/strata_control/drafting.py	2026-12-24 23:45:08.994360768 +0000
+@@ -1119,7 +1119,7 @@
+ #: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
+ #: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
+ QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86", "sm_70", "gfx1201", "gfx1100", "gfx1150", "gfx1151"}      # sm_70 (V100, 0.2.33 KQV): +3% short, -8% at 16K; gfx1201 / gfx1100 / gfx1151: AMD-ONE (R9700 Ultra, RX 7900, Strix Halo); gfx1150: GFX1150 (Radeon 890M, GSQ DFlash2 window 5: the same greedy ids as the 0.1.80 local build at window 6, 3 of 3)
+-QWEN4_SLOWER_ARCHS: set[str] = {"sm_60", "sm_61", "gfx1030", "gfx1031", "gfx1032"}                # Pascal (P40, 0.2.33 KQV): -16% after 4K, -24% at 16K against MTP; RDNA2 (AMD-ONE): slower than the MTP
++QWEN4_SLOWER_ARCHS: set[str] = {"sm_60", "sm_61", "gfx803", "gfx1030", "gfx1031", "gfx1032"}                # Pascal (P40, 0.2.33 KQV): -16% after 4K, -24% at 16K against MTP; RDNA2 (AMD-ONE): slower than the MTP
+ QWEN4_GGUF_WINDOW = 6
+ QWEN4_GGUF_CONF = 0.35
+ #: A Mac (Metal, M5 Max; both routes run `strata`): the window is 4.  Measured MAC-DF2 2026-12-15: on the .strata tier (Compact) a window of 5 or more verifies in the engine's multi-row path and
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/strata_control/engine_component.py b/terminal/strata_control/engine_component.py
+--- a/terminal/strata_control/engine_component.py	2026-12-24 23:43:49.225510311 +0000
++++ b/terminal/strata_control/engine_component.py	2026-12-24 23:45:08.994589124 +0000
+@@ -747,7 +747,8 @@
+ WIN_AMD_DEVICE_ARCH = {0x744C: "gfx1100", 0x7448: "gfx1100", 0x745E: "gfx1100", 0x747E: "gfx1101", 0x7480: "gfx1102",
+                        0x7590: "gfx1200", 0x7550: "gfx1201", 0x7551: "gfx1201",
+                        0x73BF: "gfx1030", 0x73AF: "gfx1030", 0x73A5: "gfx1030", 0x73A1: "gfx1030", 0x73DF: "gfx1031",
+-                       0x73FF: "gfx1032", 0x73EF: "gfx1032", 0x73E3: "gfx1032"}
++                       0x73FF: "gfx1032", 0x73EF: "gfx1032", 0x73E3: "gfx1032",
++                       0x67DF: "gfx803", 0x6FDF: "gfx803", 0x67EF: "gfx803", 0x67FF: "gfx803"}
+ WIN_AMD_UMA_IDS = {0x1586: "gfx1151",                                   # Strix Halo (8060S/8050S/8040S): unified memory, supported
+                    0x150E: "gfx1150",                                   # Strix Point (890M/880M): unified memory, supported
+                    0x15BF: "gfx1103", 0x15C8: "gfx1103", 0x164F: "gfx1103",  # Phoenix (780M/760M/740M): unified memory, supported
+@@ -790,6 +791,8 @@
+             return "gfx1032"
+         if number in (6500, 6400):
+             return "gfx1034"
++    if re.search(r"\bRX\s*(?:470|480|570|580|590)\b|\bPOLARIS\s*(?:10|20|30)\b", text):
++        return "gfx803"
+     return ""
+ 
+ 
+@@ -1190,6 +1193,7 @@
+ 
+ #: The AMD card families a person knows by the box they bought, for the one plain line when a build is for another family.
+ HIP_FAMILIES = (("RX 9000", ("gfx1200", "gfx1201")), ("RX 7000", ("gfx1100", "gfx1101", "gfx1102")), ("RX 6000", ("gfx1030", "gfx1031", "gfx1032")),
++                ("RX 400/500", ("gfx803",)),
+                 ("Ryzen AI Max", ("gfx1151",)), ("Ryzen AI 300", ("gfx1150",)), ("Radeon 780M", ("gfx1103",)),
+                 ("Radeon 860M / 840M", ("gfx1152",)))   # Krackan Point: supported since this version, unvalidated
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/strata_control/nemochonk_family.py b/terminal/strata_control/nemochonk_family.py
+--- a/terminal/strata_control/nemochonk_family.py	2026-12-24 23:43:49.225774552 +0000
++++ b/terminal/strata_control/nemochonk_family.py	2026-12-24 23:45:08.994733245 +0000
+@@ -347,6 +347,14 @@
+         return False
+     if str((os.environ if env is None else env).get(BACKENDS_ENV) or "").strip():
+         return True
++    if str(backend or "").strip().lower() == "hip":
++        try:
++            from strata_control import engine_component as ec
++            archs = ec.hip_archs_present() or ec.hip_archs_from_pci()
++            if archs and all(str(a).split(":")[0].lower() == "gfx803" for a in archs):
++                return False
++        except Exception:
++            pass
+     return feed_has_engine(feed, backend, platform, machine) is not False
+ 
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/strata_control/qwen4_family.py b/terminal/strata_control/qwen4_family.py
+--- a/terminal/strata_control/qwen4_family.py	2026-12-24 23:43:49.226054957 +0000
++++ b/terminal/strata_control/qwen4_family.py	2026-12-24 23:45:08.994993486 +0000
+@@ -225,6 +225,7 @@
+     "gfx12": ("gfx1200", "gfx1201"),
+     "gfx11": ("gfx1100", "gfx1101", "gfx1102", "gfx1150", "gfx1151"),           # the archs the rx7900 / halo / Windows rdna3 / strixpoint packages are built for
+     "gfx103": ("gfx1030", "gfx1031", "gfx1032"),                     # the archs the rx6000 packages are built for
++    "gfx803": ("gfx803",),                                           # community Polaris port (strata-gfx803)
+ }
+ 
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/strata_control/qwen4_fit.py b/terminal/strata_control/qwen4_fit.py
+--- a/terminal/strata_control/qwen4_fit.py	2026-12-24 12:49:30.787641754 +0000
++++ b/terminal/strata_control/qwen4_fit.py	2026-12-24 23:45:08.995255135 +0000
+@@ -781,6 +781,7 @@
+     {"key": "rtx50", "label": "RTX 50 / Blackwell", "backend": "cuda", "arch": (100, 103, 120), "cuda": 13, "cuda12_allowed": False, "level": "tested"},
+     {"key": "spark", "label": "DGX Spark (GB10)", "backend": "cuda", "arch": (121,), "cuda": 13, "cuda12_allowed": False, "level": "compiled", "unified": True},
+     #: tested (QA0234, 0.2.34): LITE-OUT: Qwen4 tiers on the main engine on an RX 6700 XT (boxia); QA-LINUX-AMD G2 / launch / chat / picture on the 6700 XT (phaseA-tests/lite-out/notes-lite-out.md, qa0234/linux-amd.md).
++    {"key": "polaris", "label": "Radeon RX 400/500 (Polaris)", "backend": "hip", "gfx": ("gfx803",), "level": "tested"},
+     {"key": "rdna2", "label": "Radeon RX 6000 (RDNA 2)", "backend": "hip", "gfx": ("gfx1030", "gfx1031", "gfx1032", "gfx1034"), "level": "tested"},
+     #: tested (QA0234, 0.2.34): LITE-OUT: RX 7900 XT (boxia), quality checked against BF16 (phaseA-tests/lite-out/notes-lite-out.md); QA-LINUX-AMD flows A-E on the 7900 XT (qa0234/linux-amd.md).
+     {"key": "rdna3", "label": "Radeon RX 7000 / Pro W7000 (RDNA 3)", "backend": "hip", "gfx": ("gfx1100", "gfx1101", "gfx1102"), "level": "tested"},
+@@ -827,7 +828,7 @@
+ 
+ #: AMD cards by the engine build that runs them: an engine package holds machine code for one family (RDNA 2 = the rx6000 / rdna2 packages, RDNA 3 and the Strix chips = rx7900 / halo / rdna3,
+ #: RDNA 4 = rx9070). One package covers every card of its family and none of another, so a split across families dies at the engine's start (QA0234 GHV-N-9290b: gfx1201 + gfx1030).
+-HIP_FAMILY_OF_KEY = {"rdna2": "RDNA 2 (RX 6000)", "rdna3": "RDNA 3 (RX 7000)", "strix": "RDNA 3 (RX 7000)", "strix_point": "RDNA 3 (RX 7000)", "rdna4": "RDNA 4 (RX 9000)"}
++HIP_FAMILY_OF_KEY = {"polaris": "Polaris (RX 400/500)", "rdna2": "RDNA 2 (RX 6000)", "rdna3": "RDNA 3 (RX 7000)", "strix": "RDNA 3 (RX 7000)", "strix_point": "RDNA 3 (RX 7000)", "rdna4": "RDNA 4 (RX 9000)"}
+ 
+ 
+ def hip_family(arch) -> str | None:
+@@ -932,7 +933,7 @@
+ #:          RX 7800 / 7700 / 7600, come with the measured gfx1100 as one class).
+ #: HIP_SPILL_PLAIN False turns it off everywhere; an arch list that cannot be read keeps the rule.  Still on: RDNA4 (gfx1200 / gfx1201), not measured on the main route.
+ HIP_SPILL_PLAIN = True
+-HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102")
++HIP_SPILL_PLAIN_OFF_ARCHS = ("gfx803", "gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102")
+ HIP_SPILL_PLAIN_WHY = "its experts do not all fit this card, and on AMD the draft layer brought no speed there and can change the answer on long prompts"
+ 
+ 
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/tools/qwen4_split_gguf.py b/terminal/tools/qwen4_split_gguf.py
+--- a/terminal/tools/qwen4_split_gguf.py	2026-12-24 12:49:31.566891395 +0000
++++ b/terminal/tools/qwen4_split_gguf.py	2026-12-24 23:45:08.995353081 +0000
+@@ -35,6 +35,7 @@
+     sys.modules["_wmi"] = None
+ 
+ import argparse
++import os
+ import re
+ import sys
+ from pathlib import Path
+@@ -149,7 +150,8 @@
+     splits = merged_splits(meta)
+     drop_prefix = "blk.%d." % trunk
+ 
+-    w = gguf.GGUFWriter(a.out, arch="qwen4exp")
++    tmp_out = str(a.out) + ".tmp"
++    w = gguf.GGUFWriter(tmp_out, arch="qwen4exp")
+     w.data_alignment = r.alignment
+     written = transcoded = kept_iq1s = 0
+     for key, f in r.fields.items():
+@@ -204,6 +206,7 @@
+     w.write_kv_data_to_file()
+     w.write_tensors_to_file()
+     w.close()
++    os.replace(tmp_out, a.out)
+     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits%s"
+           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values()),
+              ", %d IQ1_S -> IQ1_M" % transcoded if a.iq1s_as_iq1m else ""))
+diff -ruN -x __pycache__ -x .pytest_cache a/terminal/tools/strata_mcp.py b/terminal/tools/strata_mcp.py
+--- a/terminal/tools/strata_mcp.py	2026-12-24 23:43:49.227526922 +0000
++++ b/terminal/tools/strata_mcp.py	2026-12-24 23:46:24.333822730 +0000
+@@ -2584,9 +2584,11 @@
+                 intel_blocked = any(g.get("vendor") == "intel" for g in usable) and not d.get("nemochonk") and not d.get("glimmer") and not _intel_route_here(d, m, f)       # (NemoChonk / Glimmer say their own sentence, below)
+                 nemo_blocked = bool(nemo and not nemo.get("shipped", True))          # THE switch (nemochonk_family.SHIPPED_BACKENDS): no NemoChonk engine for this backend in this release
+                 glim_blocked = bool(glim and not glim.get("shipped", True))
++                polaris_blocked = bool(usable) and all(g.get("arch") == "gfx803" for g in usable) and any(d.get(k) for k in ("hy4", "ling32", "nemochonk", "glimmer", "dsv41"))
+                 sizes.append({"model": m, "about": d["about"], "download_gb": self.qwen4_download_gb(m, ram, usable, d["download_gb"]) if d.get("qwen4") else d["download_gb"],
+                               **({"offered": False, "offered_note": nemo["backend_words"]} if nemo_blocked else {}),
+                               **({"offered": False, "offered_note": glim["backend_words"]} if glim_blocked else {}),
++                              **({"offered": False, "offered_note": "No AMD Polaris (gfx803) engine for this model yet. Qwen 4 35B-A3B, Inkling-2-Mini, Qwen 3.6, and Qwen 3.8 Flash-Next are supported."} if polaris_blocked and not nemo_blocked and not glim_blocked else {}),
+                               **({"offered": False, "offered_note": "No Intel Arc engine for Windows yet for this model: it runs on Linux; Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows."} if intel_blocked else {}),
+                               **({"hy4": hy4} if hy4 else {}),
+                               **({"inkling": ink} if ink else {}),
+@@ -3297,7 +3299,7 @@
+     return [{"name": x.get("Name"), "driver": x.get("DriverVersion")} for x in d if isinstance(x, dict)]
+ 
+ 
+-KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151")   # gfx1032: the RX 6600 / 6650 XT, in the RX 6000 engine package since 0.2.16 (#5261)
++KFD_SUPPORTED = ("gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030", "gfx1031", "gfx1032", "gfx1151", "gfx803")   # gfx1032: the RX 6600 / 6650 XT, in the RX 6000 engine package since 0.2.16 (#5261)
+ 
+ 
+ def kfd_gpus(sysfs: str = "/sys") -> list:
+diff -ruN -x node_modules -x dist a/app/host/server/bundled-engine.mjs b/app/host/server/bundled-engine.mjs
+--- a/app/host/server/bundled-engine.mjs	2026-12-24 12:49:20.189450385 +0000
++++ b/app/host/server/bundled-engine.mjs	2026-12-24 23:45:08.991309167 +0000
+@@ -133,7 +133,7 @@
+   return gpuBackendsHere(env, options)[0] ?? null;
+ }
+ 
+-const HIP_FAMILIES = [['RX 9000', ['gfx1200', 'gfx1201']], ['RX 7000', ['gfx1100', 'gfx1101', 'gfx1102']], ['RX 6000', ['gfx1030', 'gfx1031']], ['Ryzen AI Max', ['gfx1151']]];
++const HIP_FAMILIES = [['RX 9000', ['gfx1200', 'gfx1201']], ['RX 7000', ['gfx1100', 'gfx1101', 'gfx1102']], ['RX 6000', ['gfx1030', 'gfx1031']], ['RX 400/500', ['gfx803']], ['Ryzen AI Max', ['gfx1151']]];
+ const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel' };
+ 
+ /** The plain sentence for a build made for another make of graphics card than this PC has. */
+diff -ruN -x node_modules -x dist a/app/host/server/control-runtime.mjs b/app/host/server/control-runtime.mjs
+--- a/app/host/server/control-runtime.mjs	2026-12-24 12:49:20.189906990 +0000
++++ b/app/host/server/control-runtime.mjs	2026-12-24 23:46:24.334023616 +0000
+@@ -297,6 +297,15 @@
+      * STRATA_NO_ACQUIRE for that one process. Starting, serving, listing and rolling back never do.
+      */
+     async updateCheck({ feed = env.STRATA_UPDATE_FEED ?? null, appVersion = env.STRATA_APP_VERSION ?? null, wantEngine = false } = {}) {
++      if (env.STRATA_GFX803_RUNTIME) {
++        return {
++          ok: true,
++          engine: { status: 'current', installed: { version: '0.1.94' }, reasons: ['Community AMD Polaris (gfx803) build: check github.com/vramcalculator/strata-gfx803 for updates.'] },
++          control: { status: 'current', installed: { version: control.bundle?.version ?? '0.1.94' } },
++          app: { status: 'current' },
++          shapes: {},
++        };
++      }
+       /* One check at a time per question: Control's update lock lets one `update --check` in and refuses the rest ("another update is already running"). Two pages
+          (the app window and a browser tab), the first-run card and Settings > About, or a press at the same moment as the first read each started their own
+          check, and the one that lost the lock showed "couldn't read its download list" for good (0.2.16 N-A1, about 1 start in 8) or "another update is already
+@@ -325,6 +334,9 @@
+       return attempt;
+     },
+     async update({ feed = env.STRATA_UPDATE_FEED ?? null, engine = true, control: withControl = true, appVersion = env.STRATA_APP_VERSION ?? null, force = false, stopModel = false, wantEngine = false, onEvent = null, signal = null } = {}) {
++      if (env.STRATA_GFX803_RUNTIME) {
++        return { ok: true, results: [], notice: 'Community AMD Polaris (gfx803) build: check github.com/vramcalculator/strata-gfx803 for updates.' };
++      }
+       const args = ['update', '--output', 'jsonl', ...feedArgs(feed), ...(engine ? (wantEngine ? ['--want-engine'] : []) : ['--no-engine']), ...(withControl ? [] : ['--no-control']),
+         ...(appVersion ? ['--app-version', appVersion] : []), ...(force ? ['--force'] : []), ...(stopModel ? ['--stop-model'] : [])];
+       const result = await callWantingEngine(args, { timeoutMs: 3 * 3600_000, acquire: true, onLine: onEvent ?? (() => {}), signal });

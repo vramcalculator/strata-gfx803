@@ -1,0 +1,56 @@
+This release archive bundles binaries compiled from open-source components:
+
+1. Strata (bin/strata, bin/strata-vision, data/draft_vocab_en.bin)
+   Upstream: https://github.com/Niko1221/Strata (MIT License)
+   Modified with the patches from https://github.com/vramcalculator/strata-gfx803
+
+2. ROCm / ROCr / CLR / hipBLAS / rocBLAS / rocSOLVER / AMD COMGR / LLVM, including its OpenMP runtime libomp (lib/)
+   Built from https://github.com/Schaka/rocm-gfx803 (commit 8a28235, ROCm 10.1 Polaris support)
+   Upstream components under MIT, NCSA/UIUC, and Apache-2.0 with LLVM Exception licenses.
+
+3. Bundled Linux userspace runtime libraries (lib/sys/)
+   Ubuntu 26.04 GNU C Library (LGPL-2.1+), GCC runtime / libstdc++ (GPL-3.0 with GCC Runtime Library Exception),
+   libdrm (MIT), libnuma (LGPL-2.1), elfutils libelf (LGPL-3.0+), zlib (Zlib), zstd (BSD-3-Clause).
+   Corresponding upstream source packages are available from https://packages.ubuntu.com/ (resolute).
+
+   Helper libraries of the ROCm runtime (lib/sdma/, lib/rocm_sysdeps/), built by the ROCm project from these sources:
+   elfutils libelf (LGPL-3.0+ or GPL-2.0+), libdrm (MIT), numactl libnuma (LGPL-2.1), bzip2 libbz2 (bzip2 license, BSD style),
+   XZ Utils liblzma (0BSD, older parts public domain), zlib (Zlib), zstd (BSD-3-Clause).
+
+4. Launcher scripts & documentation (run-strata.sh, run-strata-vision.sh, README.txt)
+   Copyright (c) 2026 VRAMCalculator.com (MIT / CC BY 4.0)
+
+--------------------------------------------------------------------------------
+GEMM kernels for gfx803 (inside runtime/bin/strata) and the gfx8 SDMA patch (runtime/lib/sdma)
+   https://github.com/spy1134/rocm-gfx803 (MIT License), changed: FP16 / BF16 input with FP32 output
+
+MIT License
+
+Copyright (c) 2026 spy1134, Schaka and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
+
+--------------------------------------------------------------------------------
+Prompt attention kernel for gfx803 (inside runtime/bin/strata)
+   Copyright (c) 2026 Max-Korinek (https://github.com/Max-Korinek), MIT License
+   https://github.com/vramcalculator/strata-gfx803/issues/2
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.

@@ -1,0 +1,3692 @@
+--- a/engine/cmake/strata_gpu_engine.cmake
++++ b/engine/cmake/strata_gpu_engine.cmake
+@@ -539,6 +539,9 @@
+   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
+   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
+   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
++  if(STRATA_HIP_GFX906)
++    target_sources(strata_prefill PRIVATE src/prefill/polaris/polaris_gemm.cu)   # gfx803: its own FP16 / BF16 GEMM kernels
++  endif()
+   if(STRATA_ENABLE_HIP)
+     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
+     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
+@@ -1067,6 +1070,14 @@
+   endif()
+   # native_expert_i8 (our own int8 dot-product tile kernels, research, off by default) against native_expert_grouped (GPU, synthetic, no model)
+   add_executable(native_i8_parity src/kernels/native_i8_parity.cpp)
++  if(STRATA_HIP_GFX906)
++    add_executable(polaris_attn_check src/kernels/polaris_attn_check.cpp)
++    target_include_directories(polaris_attn_check PRIVATE ${_strata_gpu_include_directories})
++    target_link_libraries(polaris_attn_check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++    add_executable(polaris_i8_check src/kernels/polaris_i8_check.cpp)
++    target_include_directories(polaris_i8_check PRIVATE ${_strata_gpu_include_directories})
++    target_link_libraries(polaris_i8_check PRIVATE strata_kernels ${_strata_gpu_runtime_target})
++  endif()
+   target_include_directories(native_i8_parity PRIVATE ${_strata_gpu_include_directories})
+   target_link_libraries(native_i8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+   add_test(NAME native_i8_parity COMMAND native_i8_parity)
+--- /dev/null
++++ b/engine/src/kernels/cuda/attn803.hpp
+@@ -0,0 +1,170 @@
++// attn803.hpp - gfx8 (Polaris) prompt attention over int8 KV, 8 query heads a KV head, head_dim 256: one 256-item group per (query, KV head)
++// walks the query's selected cells in chunks of 64 with a running softmax - no split scratch, no merge kernel (qsa_decode_attn_batch's job).
++// scores: a wave has 4 rows of 16 lanes; two rows cover the 256 dimensions of a cell (8 a lane) for 4 heads, 4 cells at a time; the 16 partial sums
++//         (4 cells x 4 heads) are folded over the 16 lanes with DPP mirrors, one score a lane left.
++// values: a lane owns 4 dimensions for all 8 heads, each wave takes 16 cells of the chunk; the 4 waves are added at the end.
++// Same inputs as qsa_decode_attn_batch; not bit-identical to it (another summation order).
++#pragma once
++#include <cfloat>
++#include <cstdint>
++namespace attn803 {
++constexpr int HD = 256, G = 8, CH = 64;
++struct Args { const float* q; const int8_t *k, *v; const uint16_t *ks, *vs; const int32_t *pt, *ids, *steps; float* out; int n_kv, page, cap, sc, sw; float scale; };
++typedef const __attribute__((address_space(1))) uint32_t* P32;
++typedef const __attribute__((address_space(1))) uint16_t* P16;
++__device__ __forceinline__ float f16(uint16_t v) { return (float) __builtin_bit_cast(_Float16, v); }
++template <int CTRL> __device__ __forceinline__ float dpp(float v) {   // the partner lane's value
++    const int i = __builtin_bit_cast(int, v);
++    return __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(i, i, CTRL, 15, 15, false));
++}
++// n values a lane -> n / 2: lanes with `up` keep the upper half
++template <int N, int CTRL> __device__ __forceinline__ void fold(float (&v)[16], bool up) {
++#pragma unroll
++    for (int i = 0; i < N / 2; ++i) {
++        const float mine = up ? v[i + N / 2] : v[i], other = up ? v[i] : v[i + N / 2];
++        v[i] = mine + dpp<CTRL>(other);
++    }
++}
++__global__ __launch_bounds__(256) void kern(const Args a) {
++    __shared__ alignas(16) float sq[G][HD];        // the queries; the output at the end
++    __shared__ alignas(16) float sp[CH][G];        // scores of dimensions 0..127, then probabilities
++    __shared__ alignas(16) float s2[CH][G];        // scores of dimensions 128..255
++    __shared__ int srow[CH];
++    __shared__ float smx[G][4];
++    __shared__ alignas(16) float sf[G];
++    const int i = threadIdx.x, w = i >> 6, l64 = i & 63, row = l64 >> 4, l = i & 15, kvh = blockIdx.y;
++    const size_t qi = blockIdx.x;
++    const float* q = a.q + (qi * a.n_kv + kvh) * (G * HD);
++    float* out = a.out + (qi * a.n_kv + kvh) * (G * HD);
++    const int32_t* ids = a.ids + qi * a.cap;
++    const int n_ids = min(a.steps[qi * a.sc + a.sw], a.cap);
++#pragma unroll
++    for (int j = 0; j < 2; ++j) *reinterpret_cast<float4*>(&sq[0][0] + 4 * (i + 256 * j)) = reinterpret_cast<const float4*>(q)[i + 256 * j];
++    const P32 kb = (P32) a.k, vb = (P32) a.v; const P16 ksb = (P16) a.ks, vsb = (P16) a.vs;
++    float acc[G][4], M0 = -FLT_MAX, M1 = -FLT_MAX, L0 = 0.0f, L1 = 0.0f;
++#pragma unroll
++    for (int h = 0; h < G; ++h)
++#pragma unroll
++        for (int d = 0; d < 4; ++d) acc[h][d] = 0.0f;
++    const int d8 = (row & 1) * 16 + l;             // which 8 of the 256 dimensions the lane scores
++    const int cell = l64, h0 = 2 * w;              // softmax: the lane's cell and its 2 heads
++    for (int c0 = 0; c0 < n_ids; c0 += CH) {
++        const int nh = min(CH, n_ids - c0);
++        if (i < CH) {
++            int r = -1;
++            if (i < nh) { const int c = ids[c0 + i], pg = a.pt[c / a.page]; if (pg >= 0) r = (pg * a.n_kv + kvh) * a.page + c % a.page; }
++            srow[i] = r;
++        }
++        __syncthreads();
++        // ---- scores
++        {
++            float qq[4][8]; const int hb = (row >> 1) * 4;     // rows 0, 1: heads 0..3, rows 2, 3: heads 4..7
++#pragma unroll
++            for (int h = 0; h < 4; ++h) {
++                const float4 x = *reinterpret_cast<const float4*>(&sq[hb + h][d8 * 8]), y = *reinterpret_cast<const float4*>(&sq[hb + h][d8 * 8 + 4]);
++                qq[h][0] = x.x; qq[h][1] = x.y; qq[h][2] = x.z; qq[h][3] = x.w; qq[h][4] = y.x; qq[h][5] = y.y; qq[h][6] = y.z; qq[h][7] = y.w;
++            }
++            for (int c = w * 16; c < w * 16 + 16 && c < nh; c += 4) {
++                float pp[16]; uint32_t lo[4], hi[4]; uint16_t us[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const size_t r = (size_t) max(srow[c + j], 0);
++                    const P32 k = kb + r * (HD / 4) + 2 * d8; lo[j] = k[0]; hi[j] = k[1]; us[j] = ksb[r * 4 + (d8 >> 3)];
++                }
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float s = f16(us[j]); float kk[8];
++#pragma unroll
++                    for (int d = 0; d < 4; ++d) { kk[d] = (float) (int8_t) (lo[j] >> (8 * d)); kk[d + 4] = (float) (int8_t) (hi[j] >> (8 * d)); }
++#pragma unroll
++                    for (int h = 0; h < 4; ++h) {
++                        float t = kk[0] * qq[h][0];
++#pragma unroll
++                        for (int d = 1; d < 8; ++d) t += kk[d] * qq[h][d];
++                        pp[4 * j + h] = t * s;
++                    }
++                }
++                fold<16, 0x140>(pp, l & 8); fold<8, 0x141>(pp, l & 4); fold<4, 0x1B>(pp, l & 2); fold<2, 0xB1>(pp, l & 1);
++                (row & 1 ? s2 : sp)[c + (l >> 2)][hb + (l & 3)] = pp[0];
++            }
++        }
++        __syncthreads();
++        // ---- running softmax: a lane one cell, two heads
++        const bool ok = cell < nh && srow[cell] >= 0;
++        float x0 = -FLT_MAX, x1 = -FLT_MAX;
++        if (ok) { x0 = (sp[cell][h0] + s2[cell][h0]) * a.scale; x1 = (sp[cell][h0 + 1] + s2[cell][h0 + 1]) * a.scale; }
++        {
++            float m0 = x0, m1 = x1;
++            m0 = fmaxf(m0, dpp<0x140>(m0)); m1 = fmaxf(m1, dpp<0x140>(m1)); m0 = fmaxf(m0, dpp<0x141>(m0)); m1 = fmaxf(m1, dpp<0x141>(m1));
++            m0 = fmaxf(m0, dpp<0x1B>(m0)); m1 = fmaxf(m1, dpp<0x1B>(m1)); m0 = fmaxf(m0, dpp<0xB1>(m0)); m1 = fmaxf(m1, dpp<0xB1>(m1));
++            if (l == 0) { smx[h0][row] = m0; smx[h0 + 1][row] = m1; }
++        }
++        __syncthreads();
++        {
++            const float n0 = fmaxf(M0, fmaxf(fmaxf(smx[h0][0], smx[h0][1]), fmaxf(smx[h0][2], smx[h0][3])));
++            const float n1 = fmaxf(M1, fmaxf(fmaxf(smx[h0 + 1][0], smx[h0 + 1][1]), fmaxf(smx[h0 + 1][2], smx[h0 + 1][3])));
++            const float f0 = __expf(M0 - n0), f1 = __expf(M1 - n1), p0 = ok ? __expf(x0 - n0) : 0.0f, p1 = ok ? __expf(x1 - n1) : 0.0f;
++            M0 = n0; M1 = n1; L0 = L0 * f0 + p0; L1 = L1 * f1 + p1;
++            sp[cell][h0] = p0; sp[cell][h0 + 1] = p1;
++            if (l64 == 0) { sf[h0] = f0; sf[h0 + 1] = f1; }
++        }
++        __syncthreads();
++        // ---- values
++        {
++            const float4 fa = *reinterpret_cast<const float4*>(&sf[0]), fb = *reinterpret_cast<const float4*>(&sf[4]);
++            const float f[8] = {fa.x, fa.y, fa.z, fa.w, fb.x, fb.y, fb.z, fb.w};
++#pragma unroll
++            for (int h = 0; h < G; ++h)
++#pragma unroll
++                for (int d = 0; d < 4; ++d) acc[h][d] *= f[h];
++            for (int b = 0; b < 16; b += 4) {
++                const int c = w * 16 + b;
++                if (c >= nh) break;
++                uint32_t vv[4]; uint16_t us[4]; bool g[4];
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const int r = srow[c + j]; g[j] = r >= 0; const size_t rr = (size_t) max(r, 0);
++                    vv[j] = vb[rr * (HD / 4) + l64]; us[j] = vsb[rr * 4 + (l64 >> 4)];
++                }
++#pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    const float s = g[j] ? f16(us[j]) : 0.0f; float x[4];
++#pragma unroll
++                    for (int d = 0; d < 4; ++d) x[d] = (float) (int8_t) (vv[j] >> (8 * d)) * s;
++                    const float4 pa = *reinterpret_cast<const float4*>(&sp[c + j][0]), pb = *reinterpret_cast<const float4*>(&sp[c + j][4]);
++                    const float p[8] = {pa.x, pa.y, pa.z, pa.w, pb.x, pb.y, pb.z, pb.w};
++#pragma unroll
++                    for (int h = 0; h < G; ++h)
++#pragma unroll
++                        for (int d = 0; d < 4; ++d) acc[h][d] += p[h] * x[d];
++                }
++            }
++        }
++        __syncthreads();
++    }
++    // ---- the 4 waves' sums, one after the other, then the division by the softmax sum
++    {
++        float s0 = L0, s1 = L1;
++        s0 += dpp<0x140>(s0); s1 += dpp<0x140>(s1); s0 += dpp<0x141>(s0); s1 += dpp<0x141>(s1);
++        s0 += dpp<0x1B>(s0); s1 += dpp<0x1B>(s1); s0 += dpp<0xB1>(s0); s1 += dpp<0xB1>(s1);
++        if (l == 0) { smx[h0][row] = s0; smx[h0 + 1][row] = s1; }
++    }
++#pragma unroll
++    for (int k = 0; k < 4; ++k) {
++        if (w == k)
++#pragma unroll
++            for (int h = 0; h < G; ++h) {
++                float4 o = make_float4(acc[h][0], acc[h][1], acc[h][2], acc[h][3]); float4* const t = reinterpret_cast<float4*>(&sq[h][4 * l64]);
++                if (k) { const float4 z = *t; o.x += z.x; o.y += z.y; o.z += z.z; o.w += z.w; }
++                *t = o;
++            }
++        __syncthreads();
++    }
++#pragma unroll
++    for (int j = 0; j < 2; ++j) {
++        const int e = i + 256 * j, h = e >> 6; const float S = (smx[h][0] + smx[h][1]) + (smx[h][2] + smx[h][3]), r = S > 0.0f ? 1.0f / S : 0.0f;
++        const float4 z = *reinterpret_cast<const float4*>(&sq[0][0] + 4 * e);
++        reinterpret_cast<float4*>(out)[e] = make_float4(z.x * r, z.y * r, z.z * r, z.w * r);
++    }
++}
++}  // namespace attn803
+--- a/engine/src/kernels/cuda/i8_expert.cuh
++++ b/engine/src/kernels/cuda/i8_expert.cuh
+@@ -1238,6 +1238,9 @@
+ #if !defined(__HIPCC__)
+ #include "i8h_volta.cuh"   // TUNE-0216: the Volta tensor-core form (tile code 5)
+ #endif
++#if defined(STRATA_HIP_GFX906)
++#include "i8_polaris.cuh"   // gfx803: two entries per 24-bit multiply-add (tile codes 2 to 4)
++#endif
+ 
+ // ---------------------------------------------------------------- host side
+ struct I8Args {
+@@ -1251,6 +1254,7 @@
+     int bisect;
+     bool n8 = false;     // tile codes 2-4: 8-entry slices with two weight rows per thread (see i8_kernel, NR)
+     bool gg = false;     // tile codes 2-4, a big-grid format (i8_gg_type): the grid read from global memory (see I8Smem, GG; Volta)
++    int64_t avg = 0;     // entries an expert (the gfx803 kernels' choice)
+ };
+ 
+ // what the last native_expert_i8 call asked its two launches for (the tile code, the dynamic shared memory in bytes passed as the launch's third argument, and
+@@ -1277,6 +1281,17 @@
+     }
+ #endif
+     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
++#if defined(STRATA_HIP_GFX906)
++    if constexpr (i8p_type(T) && !GG) {
++        if (a.bisect == 0 && a.avg >= 12 && i8p_on()) {   // (fewer entries an expert: half of each pair would be empty)
++            constexpr size_t ps = I8PSmem<T, TM>::bytes;
++            i8p_kernel<T, GU, TM><<<grid, I8_NT, ps, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, GU ? a.ent_tok : a.ent_dst, GU ? a.x : a.hq,
++                                                          GU ? a.hq : nullptr, a.out, a.L);
++            i8_note_launch(GU, TM, ps);
++            return;
++        }
++    }
++#endif
+     if (a.n8) {   // 8-entry slices (i8_n8_takes)
+         if constexpr (GU)
+             i8_kernel<T, true, TM, true, GG><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L, a.bisect);
+--- /dev/null
++++ b/engine/src/kernels/cuda/i8_polaris.cuh
+@@ -0,0 +1,289 @@
++// i8_polaris.cuh - the gfx803 (Polaris) form of the int8 expert tiles (tile codes 2 to 4 of i8_expert.cuh), for IQ3_XXS (18) and IQ3_S (21).
++// Included by i8_expert.cuh, inside its namespace: same tiles, same decode, same stage buffers for the weights, bit-identical output.
++//
++// gfx803 has no byte dot product: every product costs a multiply and an add. Its 24-bit multiply-add runs at full rate, so here the activation
++// codes of two entries travel in one operand, a0 + (a1 << 16) (|a| <= 127: fits 24 bits signed), and one v_mad_i32_i24 makes both products.
++// Codes of these two formats are at most 62, so four products stay inside 16 bits (4 x 62 x 127 = 31,496); a chain starts at 0x8000 to keep the
++// low half from borrowing from the high one, and is split into two 32-bit sums after every four. All of it is exact integer arithmetic.
++//
++// Shared memory is the other limit, so the pairs are staged at one byte per code: bytes {a1', a0} per value, a1' = a1 - (a0 < 0). One v_perm_b32 makes
++// {a0, sign of a0, a1'} from them, which is a0 + (a1 << 16) in the 24 bits the multiply reads.
++//
++// Thread = weight rows r and r + 32 (r = tid & 31; gate and up of one feature) x entry pairs (ey + 16 p, ey + 8 + 16 p), ey = tid >> 5.
++__device__ __forceinline__ int i8p_mad(int a, int b, int c) {
++#if defined(__gfx803__)
++    int r;
++    __asm__("v_mad_i32_i24 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "v"(c));
++    return r;
++#else
++    return __mul24(a, b) + c;
++#endif
++}
++__device__ __forceinline__ int i8p_mad0(int a, int b) {   // the chain's first product, on the 0x8000 start
++#if defined(__gfx803__)
++    int r;
++    __asm__("v_mad_i32_i24 %0, %1, %2, %3" : "=v"(r) : "v"(a), "v"(b), "s"(0x8000));
++    return r;
++#else
++    return __mul24(a, b) + 0x8000;
++#endif
++}
++__device__ __forceinline__ void i8p_split(int c, int& s0, int& s1) {   // s0 += low half (unsigned), s1 += high half (signed)
++#if defined(__gfx803__)
++    __asm__("v_add_u32_sdwa %0, vcc, %0, %1 dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_0" : "+v"(s0) : "v"(c) : "vcc");
++    __asm__("v_add_u32_sdwa %0, vcc, %0, sext(%1) dst_sel:DWORD dst_unused:UNUSED_PAD src0_sel:DWORD src1_sel:WORD_1" : "+v"(s1) : "v"(c) : "vcc");
++#else
++    s0 += c & 0xFFFF;
++    s1 += c >> 16;
++#endif
++}
++__device__ __forceinline__ uint32_t i8p_perm(uint32_t hi, uint32_t lo, uint32_t sel) {
++#if defined(__HIP_DEVICE_COMPILE__)
++    return __builtin_amdgcn_perm(hi, lo, sel);
++#else
++    return hi ^ lo ^ sel;
++#endif
++}
++
++__host__ __device__ constexpr bool i8p_type(int t) { return t == 18 || t == 21; }
++
++template <int T, int TM>
++struct I8PSmem {
++    static constexpr int BM = 16 * TM, NP = BM / 2;
++    static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
++    static constexpr int SZ_W = 64 * I8_LD, SZ_A = NP * 64, SZ_R = 64 * I8_RS, SZ_D = BM * 4;
++    static constexpr int o_sg = GW, o_w = o_sg + 512, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, total = o_d + 2 * SZ_D;
++    static constexpr size_t bytes = (size_t) total * 4;
++};
++static_assert(I8PSmem<21, 4>::bytes <= 64 * 1024 && I8PSmem<18, 4>::bytes <= 64 * 1024, "a gfx803 work-group has 64 KB of shared memory");
++
++template <int T, bool GU, int TM>
++__global__ void __launch_bounds__(I8_NT)
++i8p_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
++           const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
++           block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
++    using SM = I8PSmem<T, TM>;
++    constexpr int BM = SM::BM, P = TM;
++    extern __shared__ uint4 i8p_dyn[];
++    uint32_t* const smem = (uint32_t*) i8p_dyn;
++    uint32_t* const s_grid = smem;
++    uint32_t* const s_sg = smem + SM::o_sg;
++    uint32_t* const s_w = smem + SM::o_w;
++    uint32_t* const s_a = smem + SM::o_a;
++    uint32_t* const s_r = smem + SM::o_r;
++    float* const s_ad = (float*) (smem + SM::o_d);
++    auto s_src = [&](int i) -> int& { return *(int*) (s_r + (i >> 2) * I8_RS + 16 + (i & 3)); };
++
++    const int ng = *n_groups;
++    const int ti = blockIdx.x;
++    if (ti >= tile_off[ng]) return;
++    int lo = 0, hi = ng - 1;
++    while (lo < hi) {   // the largest group whose first tile is <= ti
++        const int mid = (lo + hi + 1) >> 1;
++        if (tile_off[mid] <= ti) lo = mid; else hi = mid - 1;
++    }
++    const int g = lo;
++    const int e_lo = grp_start[g] + (ti - tile_off[g]) * BM;
++    const int e_hi = min(grp_start[g + 1], e_lo + BM);
++    const int nv = e_hi - e_lo;
++    I8P blob = i8_uniform(I8_GPTR(grp_ptr[g]));
++    const int tid = threadIdx.x, row = tid & 31, ey = tid >> 5;
++    const int K = GU ? (int) L.n_embd : (int) L.n_ff;
++    const int ns = K / I8_KS;
++    const size_t wrb = GU ? L.gu_row : L.d_row;
++
++    {
++        const uint32_t* src = i8_grid_src<T>();
++        for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
++        const uint32_t b = (uint32_t) tid;   // the sign table of i8_kernel
++        uint32_t sb = b;
++        if constexpr (T != 21) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
++        uint32_t mlo = 0, mhi = 0;
++#pragma unroll
++        for (int k = 0; k < 4; ++k) {
++            mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
++            mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
++        }
++        *(uint2*) (s_sg + 2 * b) = make_uint2(mlo, mhi);
++    }
++    const uint32_t kv[4] = {0, 0, 0, 0};
++    if (tid < BM) s_src(tid) = (e_lo + tid < e_hi) ? (GU ? ent_idx[e_lo + tid] : e_lo + tid) : -1;
++    __syncthreads();
++
++    // weights: as i8_kernel, thread = one 32-value sub-block (tid & 3) of row tid >> 2
++    const int wr = tid >> 2, wp = tid & 3;
++    uint32_t row_off;
++    if constexpr (GU) row_off = (uint32_t) ((wr >= 32 ? L.up_off : (size_t) 0) + (size_t) (blockIdx.y * 32 + (wr & 31)) * wrb);
++    else row_off = (uint32_t) (L.down_off + (size_t) (blockIdx.y * 64 + wr) * wrb);
++    const I8Off woff = i8_offs<T>(row_off, wp);
++    // activations: thread = q8_1 block (tid & 3) of entry pair tid >> 2 (entries ey + 16 p and ey + 8 + 16 p of the tile, pair = ey + 8 p)
++    I8P const abase = I8_GPTR(A);
++    const bool a_thr = tid < 4 * SM::NP;
++    const int pr = tid >> 2, pe = (pr & 7) + 16 * (pr >> 3);
++    uint32_t a_v0 = 0, a_v1 = 0;
++    if (a_thr) {
++        const int e0 = s_src(pe), e1 = s_src(pe + 8);
++        a_v0 = (uint32_t) ((size_t) (e0 >= 0 ? e0 : 0) * (size_t) ((K / 32) * 36) + (size_t) wp * 36);
++        a_v1 = (uint32_t) ((size_t) (e1 >= 0 ? e1 : 0) * (size_t) ((K / 32) * 36) + (size_t) wp * 36);
++    }
++    auto load_w = [&](int st, uint32_t (&r)[I8NR<T>]) { i8_load<T>(blob, woff, st, r); };
++    auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
++        uint32_t q[8], w[I8NW<T>];
++        int m0, m1;
++        float base, minv = 0.0f;
++        const int ibs = (st * 4 + wp) & 7;
++        i8_pack<T>(r, ibs, w);
++        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
++        uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8_LD + wp * 8);
++        dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
++        dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
++        *(uint2*) (s_r + b * SM::SZ_R + wr * I8_RS + wp * 4) = make_uint2((uint32_t) m0, __float_as_uint(base));
++    };
++    auto load_a = [&](int st, uint32_t (&x)[9], uint32_t (&y)[9]) {
++        if (a_thr) {
++            I8P p = abase + (size_t) st * 144 + a_v0;
++            I8P q = abase + (size_t) st * 144 + a_v1;
++#pragma unroll
++            for (int k = 0; k < 9; ++k) { x[k] = i8_ldw(p + 4 * k); y[k] = i8_ldw(q + 4 * k); }
++        }
++    };
++    auto store_a = [&](int b, const uint32_t (&x)[9], const uint32_t (&y)[9]) {
++        if (a_thr) {
++            uint2* d = (uint2*) (s_a + b * SM::SZ_A + pr * 64 + wp * 16);
++#pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                const uint32_t u = x[k + 1], v = y[k + 1], H = 0x80808080u;
++                const uint32_t v1 = ((v | H) - ((u >> 7) & 0x01010101u)) ^ (~v & H);   // per byte: v - (u < 0)
++                d[k] = make_uint2(i8p_perm(u, v1, 0x05010400u), i8p_perm(u, v1, 0x07030602u));
++            }
++            float* const D = s_ad + b * SM::SZ_D;
++            D[pe * 4 + wp] = __uint_as_float(x[0]);
++            D[(pe + 8) * 4 + wp] = __uint_as_float(y[0]);
++        }
++    };
++
++    float acc[P][2][2];   // [pair][row r / r + 32][entry of the pair]
++#pragma unroll
++    for (int p = 0; p < P; ++p) acc[p][0][0] = acc[p][0][1] = acc[p][1][0] = acc[p][1][1] = 0.0f;
++    uint32_t wraw[I8NR<T>], ax[9], ay[9];
++#pragma unroll
++    for (int k = 0; k < 9; ++k) ax[k] = ay[k] = 0;
++    load_w(0, wraw);
++    load_a(0, ax, ay);
++    store_w(0, 0, wraw);
++    store_a(0, ax, ay);
++    __syncthreads();
++    for (int st = 0; st < ns; ++st) {
++        const int b = st & 1;
++        if (st + 1 < ns) { load_w(st + 1, wraw); load_a(st + 1, ax, ay); }
++        const uint32_t* const W = s_w + b * SM::SZ_W + row * I8_LD;
++        const uint32_t* const Ab = s_a + b * SM::SZ_A + ey * 64;
++        const uint32_t* const Rb = s_r + b * SM::SZ_R + row * I8_RS;
++        const float* const Db = s_ad + b * SM::SZ_D + ey * 4;
++        I8_PRAGMA_UNROLL(I8_BLK_UNROLL)
++        for (int blk = 0; blk < 4; ++blk) {
++            uint2 rc[2];
++            uint4 wv[2][2];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                rc[i] = *(const uint2*) (Rb + 32 * i * I8_RS + blk * 4);
++                wv[i][0] = *(const uint4*) (W + 32 * i * I8_LD + blk * 8);
++                wv[i][1] = *(const uint4*) (W + 32 * i * I8_LD + blk * 8 + 4);
++            }
++            int w[2][32];
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const int wq[8] = {(int) wv[i][0].x, (int) wv[i][0].y, (int) wv[i][0].z, (int) wv[i][0].w,
++                                   (int) wv[i][1].x, (int) wv[i][1].y, (int) wv[i][1].z, (int) wv[i][1].w};
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    w[i][4 * k] = (int) (int8_t) wq[k];
++                    w[i][4 * k + 1] = (int) (int8_t) (wq[k] >> 8);
++                    w[i][4 * k + 2] = (int) (int8_t) (wq[k] >> 16);
++                    w[i][4 * k + 3] = wq[k] >> 24;
++                }
++            }
++#pragma unroll
++            for (int p = 0; p < P; ++p) {
++                if (16 * p >= nv) break;   // uniform: no entry of this tile in this pair column or a later one
++                const uint4* const a = (const uint4*) (Ab + p * 8 * 64 + blk * 16);
++                const uint4 a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3];
++                const uint32_t aw[16] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w, a2.x, a2.y, a2.z, a2.w, a3.x, a3.y, a3.z, a3.w};
++                int s[2][2] = {{-8 * 0x8000, 0}, {-8 * 0x8000, 0}};
++#pragma unroll
++                for (int k = 0; k < 8; ++k) {
++                    int v[4];
++                    v[0] = (int) i8p_perm(aw[2 * k], aw[2 * k], 0x0C000801u);
++                    v[1] = (int) i8p_perm(aw[2 * k], aw[2 * k], 0x0C020903u);
++                    v[2] = (int) i8p_perm(aw[2 * k + 1], aw[2 * k + 1], 0x0C000801u);
++                    v[3] = (int) i8p_perm(aw[2 * k + 1], aw[2 * k + 1], 0x0C020903u);
++#pragma unroll
++                    for (int i = 0; i < 2; ++i) {
++                        int c = i8p_mad0(w[i][4 * k], v[0]);
++                        c = i8p_mad(w[i][4 * k + 1], v[1], c);
++                        c = i8p_mad(w[i][4 * k + 2], v[2], c);
++                        c = i8p_mad(w[i][4 * k + 3], v[3], c);
++                        i8p_split(c, s[i][0], s[i][1]);
++                    }
++                }
++                const float* const D = Db + p * 64;
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    const float dw = __uint_as_float(rc[i].y);
++                    acc[p][i][0] = fmaf((float) __mul24(s[i][0], (int) rc[i].x), dw * D[blk], acc[p][i][0]);
++                    acc[p][i][1] = fmaf((float) __mul24(s[i][1], (int) rc[i].x), dw * D[32 + blk], acc[p][i][1]);
++                }
++            }
++        }
++        if (st + 1 < ns) { store_w(b ^ 1, st + 1, wraw); store_a(b ^ 1, ax, ay); }
++        __syncthreads();
++    }
++
++    if constexpr (GU) {
++        // row r gate, row r + 32 up of the same feature; the 32 lanes of a (logical) warp are the 32 features of one q8_1 block
++        const int nb = (int) (L.n_ff / 32);
++#pragma unroll
++        for (int p = 0; p < P; ++p) {
++            if (16 * p >= nv) break;
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const int e = e_lo + ey + 16 * p + 8 * i;
++                const float gv = acc[p][0][i];
++                const float h = (gv / (1.0f + __expf(-gv))) * acc[p][1][i];
++                float amax = fabsf(h);
++#pragma unroll
++                for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
++                if (e < e_hi) {
++                    const float d_inv = 127.0f / amax;
++                    block_q8_1* hb = hq + (size_t) e * nb + blockIdx.y;
++                    hb->qs[row] = i8_code(h, d_inv, amax);
++                    if (row == 0) i8_put_scale(hb, amax, d_inv);
++                }
++            }
++        }
++    } else {
++#pragma unroll
++        for (int p = 0; p < P; ++p)
++#pragma unroll
++            for (int i = 0; i < 2; ++i) {
++                const int e = e_lo + ey + 16 * p + 8 * i;
++                if (e < e_hi) {
++                    float* const o = out + (size_t) ent_idx[e] * L.n_embd + (size_t) blockIdx.y * 64 + row;
++                    o[0] = acc[p][0][i];
++                    o[32] = acc[p][1][i];
++                }
++            }
++    }
++}
++
++// STRATA_GFX803_I8=0: the general kernels
++bool i8p_on() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_GFX803_I8");
++        if (e != nullptr && std::atoi(e) == 0) return false;
++        int dev = 0;
++        hipDeviceProp_t p;
++        return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&p, dev) == hipSuccess && std::strncmp(p.gcnArchName, "gfx803", 6) == 0;
++    }();
++    return on;
++}
+--- a/engine/src/kernels/cuda/iq_kernels.cu
++++ b/engine/src/kernels/cuda/iq_kernels.cu
+@@ -8939,6 +8939,7 @@
+     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
+     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
+              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
++    a.avg = avg;
+     switch (L.gu_type) {
+         case 16: i8_launch<16, true>(tm, a, s); break;
+         case 17: i8_launch<17, true>(tm, a, s); break;
+--- a/engine/src/kernels/cuda/qsa_prompt_attn.cu
++++ b/engine/src/kernels/cuda/qsa_prompt_attn.cu
+@@ -7312,6 +7312,21 @@
+     return false;
+ }
+ 
++#if defined(STRATA_HIP_GFX906)
++#include "attn803.hpp"
++// STRATA_GFX803_ATTN=1 (off by default): the prompt attention over int8 KV on gfx8's own one-pass kernel (attn803.hpp) instead of the decode kernel
++static bool attn803_try(const float* q, const QsaAttnPools& p, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
++    static const bool on = [] { const char* v = std::getenv("STRATA_GFX803_ATTN"); const bool o = v != nullptr && v[0] == '1'; if (o) std::fprintf(stderr, "prefill attention: gfx803 one-pass kernel on (STRATA_GFX803_ATTN=1)\n"); return o; }();
++    if (!on || n_q < 8 || n_q > 65535 || s.head_dim != attn803::HD || s.n_head != attn803::G * s.n_head_kv || cap <= 0 || ids == nullptr || steps == nullptr || p.page_table == nullptr ||
++        qsa_pools_fp8(p) || p.k_q == nullptr || p.v_q == nullptr || p.k_scale == nullptr || p.v_scale == nullptr || p.k_q4 != nullptr || p.v_q4 != nullptr) return false;
++    const attn803::Args a{q, p.k_q, p.v_q, p.k_scale, p.v_scale, p.page_table, ids, steps, attn, (int) s.n_head_kv, (int) s.page_size, (int) cap, (int) kStepCount, (int) kStepWidth, 1.0f / sqrtf((float) s.head_dim)};
++    attn803::kern<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv), 256, 0, (cudaStream_t) stream>>>(a);
++    const cudaError_t e = cudaGetLastError();
++    if (e != cudaSuccess) { std::fprintf(stderr, "attn803: %s\n", cudaGetErrorString(e)); return false; }
++    return true;
++}
++#endif
++
+ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
+     if (n_q <= 0) return true;
+@@ -7321,7 +7336,7 @@
+         // keeps the old kernel.
+         // #371: the compute capability with its minor - sm_70 (V100) has no m16n8k8 (the kernels trap below sm_75)
+ #if defined(STRATA_HIP_GFX906)
+-        return false;   // gfx906: the tensor-core and WMMA kernels are not for it; the FP32 kernel runs
++        return attn803_try(q, pools, ids, steps, cap, s, attn, n_q, stream);   // gfx803: STRATA_GFX803_ATTN=1; false = the FP32 kernel runs
+ #endif
+         static int cc[64] = {};
+         int dev = 0;
+--- /dev/null
++++ b/engine/src/kernels/polaris_attn_check.cpp
+@@ -0,0 +1,545 @@
++// src/kernels/qsa_prompt_attn_parity.cpp - perf-review D-1: the tensor-core prompt attention (qsa_prompt_attn.hpp)
++// against the FP32 kernel it replaces (`qsa_decode_attn_batch`) and an FP64 host reference (GPU, synthetic, no model).
++//
++// Int8, FP16 and Q4_0 pools with random codes, scales and queries; selections shaped like the prompt path's (the 2,051
++// widest, a recent window plus older cells that drift slowly from one query to the next, so neighbours share most
++// of them as they do in a real prompt; short contexts take every cell). Checks:
++//   1. against FP64, the new kernel's error is no larger than a small multiple of the old kernel's (both FP32 math);
++//   2. the new and old outputs agree to a relative 1e-4 of the output scale;
++// then times both over a prompt chunk (the old one in batches of 32, as prefill.cpp calls it).
++// HIP builds (S6): the same checks for the RDNA4 matrix-core kernel (STRATA_HIP_WMMA), skipped (77) off gfx12.
++// Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
++#include "strata/kernels/qsa.hpp"
++#include "strata/kernels/qsa_decode_attn.hpp"
++#include "strata/kernels/qsa_prompt_attn.hpp"
++#include "strata/kernels/kv_q4.hpp"
++#include "strata/core/emulate.hpp"
++
++#include <cuda_fp16.h>
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <random>
++#include <vector>
++
++namespace k = strata::kernels;
++
++namespace {
++void ck(cudaError_t e, const char* w) {
++    if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
++}
++template <typename T> T* up(const std::vector<T>& h) {
++    T* d = nullptr;
++    ck(cudaMalloc(&d, h.size() * sizeof(T) + 64), "malloc");
++    ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
++    return d;
++}
++float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
++uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
++
++int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
++#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
++    if (fmt == 2) {   // mode 4 (Q4_0 KV) runs on sm_80 and newer only: below that the dispatcher keeps the old kernel
++        int dev = 0, major = 0;
++        ck(cudaGetDevice(&dev), "device");
++        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
++        const int eff_major = strata::cc_major_of(major);
++        if (eff_major < 8) {
++            std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV on sm_80+ only (this device: sm_%d)\n",
++                        (long long) ctx, eff_major);
++            return 0;
++        }
++    }
++#endif
++    const k::QsaShapes s = k::qsa_real_shapes();
++    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
++    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
++    std::mt19937 rng(1234 + fmt);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::uniform_int_distribution<int> code(-127, 127);
++    std::uniform_real_distribution<float> sc(0.005f, 0.03f);
++    // pools; page table a shuffled permutation (the readers must follow it)
++    std::vector<int8_t> kq, vq;
++    std::vector<uint16_t> ks, vs, kh, vh;
++    std::vector<uint8_t> k4, v4;   // q4_0: 8 blocks of {fp16 d, 16 code bytes} per row (kv_q4.hpp)
++    constexpr int64_t B4 = 18, ROW4 = 8 * B4;
++    if (fmt == 2) {
++        std::uniform_int_distribution<int> byte(0, 255);
++        // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
++        // cells mix signs and magnitudes (a positive-only bound on them overflowed FP16 on real K/V)
++        std::uniform_real_distribution<float> lg(std::log(0.01f), std::log(1.0f));
++        auto sc4 = [&](std::mt19937& r) { return std::exp(lg(r)) * (byte(r) & 1 ? -1.0f : 1.0f); };
++        k4.resize(rows * ROW4); v4.resize(rows * ROW4);
++        for (auto* pool : {&k4, &v4})
++            for (int64_t b = 0; b < rows * 8; ++b) {
++                const uint16_t d = f2h(sc4(rng));
++                std::memcpy(pool->data() + b * B4, &d, 2);
++                for (int j = 0; j < 16; ++j) (*pool)[b * B4 + 2 + j] = (uint8_t) byte(rng);
++            }
++    } else if (fmt == 1) {
++        kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
++        for (auto& x : kq) x = (int8_t) code(rng);
++        for (auto& x : vq) x = (int8_t) code(rng);
++        for (auto& x : ks) x = f2h(sc(rng));
++        for (auto& x : vs) x = f2h(sc(rng));
++    } else {
++        kh.resize(rows * HD); vh.resize(rows * HD);
++        for (auto& x : kh) x = f2h(nd(rng) * 1.5f);
++        for (auto& x : vh) x = f2h(nd(rng));
++    }
++    std::vector<int32_t> table(pages);
++    for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
++    std::shuffle(table.begin(), table.end(), rng);
++    // queries at positions ctx - nq .. ctx - 1
++    const int64_t cap = k::qsa_selection_width(ctx, s);
++    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
++    std::vector<float> q((size_t) (nq * NH * HD));
++    for (auto& x : q) x = nd(rng) * 2.0f;
++    std::vector<int32_t> old_cells;
++    for (int64_t i = 0; i < nq; ++i) {
++        const int64_t pos = ctx - nq + i, nkv = pos + 1;
++        const int64_t w = k::qsa_selection_width(nkv, s);
++        int32_t* sel = ids.data() + i * cap;
++        steps[i * k::kStepCount + k::kStepWidth] = (int32_t) w;
++        if (w == nkv) {
++            for (int64_t c = 0; c < w; ++c) sel[c] = (int32_t) c;
++            continue;
++        }
++        const int64_t recent = 512, older = w - recent;
++        if ((int64_t) old_cells.size() != older) {   // the older cells: a set that drifts ~3% per query
++            std::vector<int32_t> all((size_t) (nkv - recent));
++            for (int64_t c = 0; c < nkv - recent; ++c) all[c] = (int32_t) c;
++            std::shuffle(all.begin(), all.end(), rng);
++            old_cells.assign(all.begin(), all.begin() + older);
++        } else {
++            std::uniform_int_distribution<int64_t> pick(0, older - 1), any(0, nkv - recent - 1);
++            for (int r = 0; r < older / 32; ++r) {
++                const int32_t c = (int32_t) any(rng);
++                if (std::find(old_cells.begin(), old_cells.end(), c) == old_cells.end()) old_cells[pick(rng)] = c;
++            }
++        }
++        std::vector<int32_t> v(old_cells);
++        for (int64_t c = nkv - recent; c < nkv; ++c) v.push_back((int32_t) c);
++        std::sort(v.begin(), v.end());
++        std::copy(v.begin(), v.end(), sel);
++    }
++    // QA_SAME=1 (S23 probe): every query reads the same first-w cells - the best case of any K/V sharing between queries
++    // (all loads hit the caches); QA_SAME=2: query i reads a window of w cells at i / 4 * 64 (neighbours share ~90%)
++    if (const char* sm = std::getenv("QA_SAME")) {
++        const int mode = std::atoi(sm);
++        for (int64_t i = 0; i < nq; ++i) {
++            const int64_t w = steps[i * k::kStepCount + k::kStepWidth], nkv = ctx - nq + i + 1;
++            if (w == nkv) continue;
++            if (mode == 3 || mode == 4) {   // 3: w random cells per query (no overlap beyond chance); 4: a 4-query group shares
++                // one random set of w - 512 cells (the union of 4 queries = 1x), the last 512 cells recent
++                std::mt19937 r3((unsigned) (mode == 3 ? i : i / 4) * 2654435761u + 7);
++                std::vector<int32_t> all((size_t) (nkv - 512));
++                for (int64_t c = 0; c < nkv - 512; ++c) all[c] = (int32_t) c;
++                std::shuffle(all.begin(), all.end(), r3);
++                std::vector<int32_t> v(all.begin(), all.begin() + (w - 512));
++                for (int64_t c = nkv - 512; c < nkv; ++c) v.push_back((int32_t) c);
++                std::sort(v.begin(), v.end());
++                std::copy(v.begin(), v.end(), ids.data() + i * cap);
++                continue;
++            }
++            const int64_t base = mode == 1 ? 0 : std::min<int64_t>(i / 4 * 64, nkv - w);
++            for (int64_t c = 0; c < w; ++c) ids[i * cap + c] = (int32_t) (base + c);
++        }
++    }
++    // QA_DUMP=<file> QA_LAYER=n (S23 probe): the engine's own selections (STRATA_QSA_DUMP records {layer, pos0, T, cap} +
++    // T*cap cells): the last record of that layer, whose T must be nq and pos0 + T ctx
++    if (const char* df = std::getenv("QA_DUMP")) {
++        const int want = std::getenv("QA_LAYER") ? std::atoi(std::getenv("QA_LAYER")) : 3;
++        std::FILE* f = std::fopen(df, "rb");
++        if (!f) { std::fprintf(stderr, "QA_DUMP: cannot open\n"); std::exit(2); }
++        int32_t h[4];
++        long at = -1;
++        while (std::fread(h, 4, 4, f) == 4) {
++            const long data = std::ftell(f);
++            if (h[0] == want && h[2] == nq && h[1] + h[2] == ctx && h[3] == cap) at = data;
++            std::fseek(f, (long) h[2] * h[3] * 4, SEEK_CUR);
++        }
++        if (at < 0) { std::fprintf(stderr, "QA_DUMP: no record for layer %d, T %lld, ctx %lld\n", want, (long long) nq, (long long) ctx); std::exit(2); }
++        std::fseek(f, at, SEEK_SET);
++        if (std::fread(ids.data(), 4, ids.size(), f) != ids.size()) std::exit(2);
++        std::fclose(f);
++        for (int grp : {2, 4, 8, 16}) {   // the union of `grp` neighbouring queries' cells against grp x the width
++            double su = 0, sw = 0;
++            for (int64_t i0 = 0; i0 + grp <= nq; i0 += grp * 16) {
++                std::vector<int32_t> u;
++                for (int g2 = 0; g2 < grp; ++g2) {
++                    const int64_t w = steps[(i0 + g2) * k::kStepCount + k::kStepWidth];
++                    u.insert(u.end(), ids.begin() + (i0 + g2) * cap, ids.begin() + (i0 + g2) * cap + w);
++                    sw += (double) w;
++                }
++                std::sort(u.begin(), u.end());
++                su += (double) (std::unique(u.begin(), u.end()) - u.begin());
++            }
++            std::printf("QA_DUMP overlap: %d-query groups read %.2fx the cells of one query (%.1f%% of %d x)\n", grp,
++                        su * grp / sw, 100.0 * su / sw, grp);
++        }
++    }
++    k::QsaAttnPools pl;
++    if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
++    else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
++    else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
++    // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
++    // nibble of byte j - 16, minus 8, times the block's scale
++    auto q4v = [&](const std::vector<uint8_t>& pool, int64_t row, int64_t d) {
++        const uint8_t* blk = pool.data() + row * ROW4 + (d / 32) * B4;
++        uint16_t sc;
++        std::memcpy(&sc, blk, 2);
++        const int j = (int) (d % 32);
++        const int code = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4);
++        return (double) (code - 8) * h2f(sc);
++    };
++    pl.page_table = up(table);
++    const int32_t* d_ids = up(ids);
++    const int32_t* d_steps = up(steps);
++    const float* d_q = up(q);
++    float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
++    const int64_t batch = 32;
++    ck(cudaMalloc(&d_old, nq * NH * HD * 4), "malloc");
++    ck(cudaMalloc(&d_new, nq * NH * HD * 4), "malloc");
++    ck(cudaMalloc(&scratch, batch * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
++    auto old_run = [&]() {
++        for (int64_t t0 = 0; t0 < nq; t0 += batch)
++            k::qsa_decode_attn_batch(d_q + t0 * NH * HD, pl, d_ids + t0 * cap, d_steps + t0 * k::kStepCount, cap, s,
++                                     scratch, d_old + t0 * NH * HD, std::min(batch, nq - t0), nullptr);
++    };
++    // int8 KV: v2 here, and the opt-in INT8-MMA kernel (STRATA_PROMPT_ATTN_IMMA) checked and timed below beside it
++    if (fmt == 1) k::qsa_prompt_attn_set_imma(0);
++    auto new_run = [&]() {
++        if (!k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr)) {
++            std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools\n");
++            std::exit(2);
++        }
++    };
++    float* d_im = nullptr;
++    ck(cudaMalloc(&d_im, nq * NH * HD * 4), "malloc");
++    auto imma_run = [&]() {
++        k::qsa_prompt_attn_set_imma(1);
++        const bool ok = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_im, nq, nullptr);
++        k::qsa_prompt_attn_set_imma(0);
++        if (!ok) { std::fprintf(stderr, "qsa_prompt_attn_batch refused the pools (imma)\n"); std::exit(2); }
++    };
++    old_run();
++    new_run();
++    if (fmt == 1) imma_run();
++    ck(cudaDeviceSynchronize(), "run");
++    std::vector<float> o((size_t) (nq * NH * HD)), nw(o.size()), im(fmt == 1 ? o.size() : 0);
++    if (fmt == 1) ck(cudaMemcpy(im.data(), d_im, im.size() * 4, cudaMemcpyDeviceToHost), "down");
++    ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
++    ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
++    {   // a hash of the new kernel's output bits (bitwise A/B of two builds / switches)
++        uint64_t hh = 1469598103934665603ull;
++        for (float x : nw) { uint32_t u; std::memcpy(&u, &x, 4); hh = (hh ^ u) * 1099511628211ull; }
++        std::printf("NEWHASH %016llx\n", (unsigned long long) hh);
++    }
++    {   // a non-finite output fails every comparison below silently (NaN > x is false): count them first
++        long long bad = 0;
++        for (float x : nw) bad += !std::isfinite(x);
++        for (float x : im) bad += !std::isfinite(x);
++        if (bad) { std::printf("FAIL ctx %lld, %lld queries: %lld non-finite outputs\n", (long long) ctx, (long long) nq, bad); return 1; }
++    }
++    // 1. FP64 reference on a sample of queries
++    double err_old = 0, err_new = 0, err_im = 0, ref_scale = 0;
++    for (int64_t i = 0; i < nq; i += std::max<int64_t>(1, nq / 16)) {
++        const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
++        const int32_t* sel = ids.data() + i * cap;
++        for (int64_t h = 0; h < NH; ++h) {
++            const int64_t kvh = h / (NH / NKV);
++            std::vector<double> sco((size_t) w);
++            double mx = -1e300;
++            for (int64_t c = 0; c < w; ++c) {
++                const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
++                double a = 0;
++                for (int64_t d = 0; d < HD; ++d) {
++                    const double kv = fmt == 2 ? q4v(k4, row, d)
++                                      : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
++                    a += (double) q[(i * NH + h) * HD + d] * kv;
++                }
++                sco[c] = a / 16.0;
++                mx = std::max(mx, sco[c]);
++            }
++            double l = 0;
++            for (auto& x : sco) { x = std::exp(x - mx); l += x; }
++            for (int64_t d = 0; d < HD; ++d) {
++                double a = 0;
++                for (int64_t c = 0; c < w; ++c) {
++                    const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
++                    const double vv = fmt == 2 ? q4v(v4, row, d)
++                                      : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
++                    a += sco[c] * vv;
++                }
++                const double r = a / l;
++                const size_t at = (size_t) ((i * NH + h) * HD + d);
++                ref_scale = std::max(ref_scale, std::fabs(r));
++                err_old = std::max(err_old, std::fabs(o[at] - r));
++                err_new = std::max(err_new, std::fabs(nw[at] - r));
++                if (fmt == 1) err_im = std::max(err_im, std::fabs(im[at] - r));
++            }
++        }
++    }
++    // 2. new vs old everywhere
++    double diff = 0, scale = 0;
++    for (size_t i = 0; i < o.size(); ++i) {
++        diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
++        scale = std::max(scale, (double) std::fabs(o[i]));
++    }
++    // 3. speed
++    cudaEvent_t e0, e1;
++    cudaEventCreate(&e0);
++    cudaEventCreate(&e1);
++    float ms_old = 0, ms_new = 0;
++    cudaEventRecord(e0);
++    for (int r = 0; r < reps; ++r) old_run();
++    cudaEventRecord(e1);
++    ck(cudaEventSynchronize(e1), "time");
++    cudaEventElapsedTime(&ms_old, e0, e1);
++    cudaEventRecord(e0);
++    for (int r = 0; r < reps; ++r) new_run();
++    cudaEventRecord(e1);
++    ck(cudaEventSynchronize(e1), "time");
++    cudaEventElapsedTime(&ms_new, e0, e1);
++    bool ok_im = true;
++    if (fmt == 1) {   // the INT8-MMA kernel: the same bounds as v2's, against FP64 and against v2
++        double d_iv = 0;
++        for (size_t i = 0; i < o.size(); ++i) d_iv = std::max(d_iv, (double) std::fabs(im[i] - nw[i]));
++        float ms_im = 0, ms_v2 = 0;
++        for (int round = 0; round < 2; ++round) {   // alternating, v2 then imma, twice; the second round counts
++            cudaEventRecord(e0);
++            for (int r = 0; r < reps; ++r) new_run();
++            cudaEventRecord(e1);
++            ck(cudaEventSynchronize(e1), "time");
++            cudaEventElapsedTime(&ms_v2, e0, e1);
++            cudaEventRecord(e0);
++            for (int r = 0; r < reps; ++r) imma_run();
++            cudaEventRecord(e1);
++            ck(cudaEventSynchronize(e1), "time");
++            cudaEventElapsedTime(&ms_im, e0, e1);
++        }
++        ok_im = err_im <= std::max(4.0 * err_old, 1e-6 * ref_scale) && d_iv <= 1e-4 * scale;
++        std::printf("%s int8 IMMA ctx %lld, %lld queries: vs FP64 %.3g (v2 %.3g, FP32 %.3g); IMMA vs v2 %.3g (%.2g of scale); "
++                    "v2 %.3f -> IMMA %.3f ms per chunk (%.2fx)\n", ok_im ? "PASS" : "FAIL", (long long) ctx, (long long) nq,
++                    err_im, err_new, err_old, d_iv, d_iv / scale, ms_v2 / reps, ms_im / reps, ms_v2 / ms_im);
++    }
++    k::qsa_prompt_attn_set_imma(-1);
++    cudaFree(d_im);
++    bool ok_gate = true;
++    if (fmt == 0) {
++        std::vector<float> qf((size_t) (nq * NH * 2 * HD));
++        std::normal_distribution<float> gd(0.f, 2.f);
++        for (int64_t i = 0; i < nq * NH; ++i) {
++            for (int64_t d = 0; d < HD; ++d) {
++                qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
++                float g = gd(rng);
++                if (i == 0 && d == 0) g = -100.0f;
++                else if (i == 0 && d == 1) g = 100.0f;
++                else if (i == 0 && d == 2) g = 0.0f;
++                qf[(size_t) (i * 2 * HD + HD + d)] = g;
++            }
++        }
++        const float* d_qf = up(qf);
++        const int64_t ld_pad = NH * HD + 64;
++        uint16_t* d_o16 = nullptr;
++        ck(cudaMalloc(&d_o16, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "malloc o16");
++        ck(cudaMemset(d_o16, 0x5a, (size_t) (nq * ld_pad) * sizeof(uint16_t)), "memset o16");
++        const bool took = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, ld_pad, nq, nullptr);
++        if (took) {
++            ck(cudaDeviceSynchronize(), "gated sync");
++            std::vector<uint16_t> o16((size_t) (nq * ld_pad));
++            ck(cudaMemcpy(o16.data(), d_o16, o16.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "down o16");
++            int max_ulp = 0;
++            int64_t diff_bits = 0;
++            double max_abs = 0.0;
++            for (int64_t t = 0; t < nq; ++t) {
++                for (int64_t h = 0; h < NH; ++h) {
++                    for (int64_t d = 0; d < HD; ++d) {
++                        const float a = nw[(size_t) ((t * NH + h) * HD + d)];
++                        const float g = qf[(size_t) ((t * NH + h) * 2 * HD + HD + d)];
++                        const float ref_f = a * (1.0f / (1.0f + std::exp(-g)));
++                        const uint16_t ref_u = f2h(ref_f);
++                        const uint16_t got_u = o16[(size_t) (t * ld_pad + h * HD + d)];
++                        if (got_u != ref_u) {
++                            ++diff_bits;
++                            const float gf = h2f(got_u);
++                            max_abs = std::max(max_abs, (double) std::fabs(gf - h2f(ref_u)));
++                            const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
++                            const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
++                            max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
++                        }
++                    }
++                }
++            }
++            float ms_gated = 0.0f;
++            cudaEventRecord(e0);
++            for (int r = 0; r < reps; ++r)
++                k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr);
++            cudaEventRecord(e1);
++            ck(cudaEventSynchronize(e1), "time gated");
++            cudaEventElapsedTime(&ms_gated, e0, e1);
++            ok_gate = max_ulp <= 1;
++            std::printf("%s fp16 gated ctx %lld, %lld queries (ld=%lld): max_h16_ulp=%d diff_bits=%lld/%lld max_abs=%.3g; "
++                        "gated %.3f ms (ungated %.3f ms, old %.3f ms, %.2fx vs old)\n",
++                        ok_gate ? "PASS" : "FAIL", (long long) ctx, (long long) nq, (long long) ld_pad, max_ulp,
++                        (long long) diff_bits, (long long) (nq * NH * HD), max_abs, ms_gated / reps, ms_new / reps,
++                        ms_old / reps, ms_old / ms_gated);
++        }
++        cudaFree(d_o16);
++        cudaFree((void*) d_qf);
++    }
++    const bool ok1 = err_new <= std::max(4.0 * err_old, 1e-6 * ref_scale) && ok_im && ok_gate;
++    const bool ok2 = diff <= 1e-4 * scale;
++    uint64_t sum = 1469598103934665603ull;   // the new kernel's output bits: two builds of it compare by this
++    for (float f : nw) {
++        uint32_t b;
++        std::memcpy(&b, &f, 4);
++        sum = (sum ^ b) * 1099511628211ull;
++    }
++    std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
++                "scale); %.3f -> %.3f ms per chunk (%.2fx); new output checksum %016llx\n",
++                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
++                err_new, ref_scale, diff, diff / scale, ms_old / reps, ms_new / reps, ms_old / ms_new, (unsigned long long) sum);
++    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
++    cudaFree(scratch);
++    cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
++    cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
++    cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
++    return ok1 && ok2 ? 0 : 1;
++}
++
++#if !defined(__HIP_PLATFORM_AMD__)
++int run_fp16_edges() {
++    const k::QsaShapes s = k::qsa_real_shapes();
++    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
++    const int64_t ctx = 128, nq = 257, cap = 64;   // >= V3_MIN_Q (256) and non-multiple of V3_WARPS (4)
++    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
++    std::mt19937 rng(4242);
++    std::normal_distribution<float> nd(0.f, 1.f);
++    std::vector<uint16_t> kh((size_t) (rows * HD)), vh((size_t) (rows * HD));
++    for (auto& x : kh) x = f2h(nd(rng) * 0.25f);
++    for (auto& x : vh) x = f2h(nd(rng) * 0.25f);
++    std::vector<int32_t> table((size_t) pages);
++    for (int64_t i = 0; i < pages; ++i) table[(size_t) i] = (int32_t) (pages - 1 - i);
++    std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
++    for (size_t i = 0; i < q.size(); ++i) q[i] = nd(rng);
++    // Query 2: all-zero q
++    for (int64_t i = 0; i < NH * HD; ++i) q[(size_t) (2 * NH * HD + i)] = 0.0f;
++    for (int64_t i = 0; i < nq * NH; ++i) {
++        for (int64_t d = 0; d < HD; ++d) {
++            qf[(size_t) (i * 2 * HD + d)] = q[(size_t) (i * HD + d)];
++            qf[(size_t) (i * 2 * HD + HD + d)] = nd(rng) * 3.0f;
++        }
++    }
++    const int widths[7] = {0, 1, 15, 16, 17, 31, 33};
++    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
++    for (int64_t i = 0; i < nq; ++i) {
++        const int w = widths[i % 7];
++        steps[(size_t) (i * k::kStepCount + k::kStepWidth)] = w;
++        for (int c = 0; c < w; ++c) ids[(size_t) (i * cap + c)] = (c * 3) % (int) ctx;
++    }
++    k::QsaAttnPools pl;
++    pl.k_pool = up(kh); pl.v_pool = up(vh); pl.page_table = up(table);
++    const int32_t* d_ids = up(ids);
++    const int32_t* d_steps = up(steps);
++    const float* d_q = up(q);
++    const float* d_qf = up(qf);
++    float *d_old = nullptr, *d_new = nullptr, *scratch = nullptr;
++    uint16_t* d_o16 = nullptr;
++    ck(cudaMalloc(&d_old, q.size() * 4), "malloc");
++    ck(cudaMalloc(&d_new, q.size() * 4), "malloc");
++    ck(cudaMalloc(&d_o16, q.size() * 2), "malloc");
++    ck(cudaMalloc(&scratch, nq * k::qsa_decode_attn_scratch_floats(cap, s) * 4), "malloc");
++    k::qsa_decode_attn_batch(d_q, pl, d_ids, d_steps, cap, s, scratch, d_old, nq, nullptr);
++    const bool ok_u = k::qsa_prompt_attn_batch(d_q, pl, d_ids, d_steps, cap, s, d_new, nq, nullptr);
++    const bool ok_g = k::qsa_prompt_attn_batch_gated(d_q, pl, d_ids, d_steps, cap, s, d_qf, d_o16, NH * HD, nq, nullptr);
++    ck(cudaDeviceSynchronize(), "edges sync");
++    std::vector<float> o(q.size()), nw(q.size());
++    std::vector<uint16_t> o16(q.size());
++    ck(cudaMemcpy(o.data(), d_old, o.size() * 4, cudaMemcpyDeviceToHost), "down");
++    ck(cudaMemcpy(nw.data(), d_new, nw.size() * 4, cudaMemcpyDeviceToHost), "down");
++    ck(cudaMemcpy(o16.data(), d_o16, o16.size() * 2, cudaMemcpyDeviceToHost), "down");
++    double diff = 0.0, scale = 0.0;
++    int max_ulp = 0;
++    bool finite_ok = true;
++    for (size_t i = 0; i < o.size(); ++i) {
++        if (!std::isfinite(nw[i])) finite_ok = false;
++        diff = std::max(diff, (double) std::fabs(o[i] - nw[i]));
++        scale = std::max(scale, (double) std::fabs(o[i]));
++    }
++    if (ok_g) {
++        for (int64_t i = 0; i < nq * NH; ++i) {
++            for (int64_t d = 0; d < HD; ++d) {
++                const size_t idx = (size_t) (i * HD + d);
++                const float g = qf[(size_t) (i * 2 * HD + HD + d)];
++                const uint16_t ref_u = f2h(nw[idx] * (1.0f / (1.0f + std::exp(-g))));
++                const uint16_t got_u = o16[idx];
++                const int si_ref = (ref_u & 0x8000u) ? -(int) (ref_u & 0x7fffu) : (int) (ref_u & 0x7fffu);
++                const int si_got = (got_u & 0x8000u) ? -(int) (got_u & 0x7fffu) : (int) (got_u & 0x7fffu);
++                max_ulp = std::max(max_ulp, std::abs(si_ref - si_got));
++            }
++        }
++    }
++    const bool pass = ok_u && finite_ok && diff <= std::max(1e-4 * scale, 1e-6) && (!ok_g || max_ulp <= 1);
++    std::printf("%s fp16 edges (w=0,1,15,16,17,31,33; q=0; nq=257): diff=%.3g scale=%.3g gated=%d max_ulp=%d\n",
++                pass ? "PASS" : "FAIL", diff, scale, (int) ok_g, max_ulp);
++    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
++    cudaFree(d_old); cudaFree(d_new); cudaFree(d_o16); cudaFree(scratch);
++    cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
++    return pass ? 0 : 1;
++}
++#endif
++
++}  // namespace
++
++int main(int argc, char** argv) {
++#if defined(__HIP_PLATFORM_AMD__)
++    // S6: on AMD the kernel under test is the RDNA4 matrix-core one (opt-in in the engine); other cards skip
++    {
++        int dev = 0;
++        hipDeviceProp_t prop{};
++        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) return 2;
++        if (std::strncmp(prop.gcnArchName, "gfx803", 6) != 0 && std::strncmp(prop.gcnArchName, "gfx12", 5) != 0 && std::strncmp(prop.gcnArchName, "gfx11", 5) != 0) {
++            std::printf("SKIP: %s is not gfx11 / gfx12 (the matrix-core prompt attention)\n", prop.gcnArchName);
++            return 77;
++        }
++#if defined(_WIN32)
++        _putenv_s("STRATA_HIP_WMMA", "1");
++#else
++        setenv("STRATA_HIP_WMMA", "1", 1);
++#endif
++    }
++#else
++    {
++        int dev = 0, major = 0;
++        ck(cudaGetDevice(&dev), "device");
++        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
++        const int eff_major = strata::cc_major_of(major);
++        if (eff_major < 7) {
++            std::printf("SKIP: qsa_prompt_attn requires sm_70+ Tensor Cores (this device: sm_%d)\n", eff_major);
++            return 77;
++        }
++    }
++#endif
++    const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;
++    const int64_t nq = argc > 2 ? std::atoll(argv[2]) : 2048;
++    const int reps = argc > 3 ? std::atoi(argv[3]) : 5;
++    int fails = 0;
++    fails += run(1, ctx, nq, reps);
++#if !defined(__HIP_PLATFORM_AMD__)
++    fails += run(0, ctx, nq, reps);   // FP16 KV: the RDNA4 kernel takes int8 KV only
++    fails += run(0, 1500, std::min<int64_t>(nq, 1500), reps);
++    fails += run_fp16_edges();
++    fails += run(2, ctx, nq, reps);   // Q4_0 KV (mode 4)
++    fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
++#endif
++    fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
++    fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
++    std::printf("FAILURES: %d\n", fails);
++    return fails;
++}
+--- /dev/null
++++ b/engine/src/kernels/polaris_i8_check.cpp
+@@ -0,0 +1,41 @@
++// Runs native_expert_i8 on fixed synthetic experts and writes the output bits and times.  Run twice, STRATA_GFX803_I8=1 and =0, and compare the
++// hash columns: they must be equal.   usage: polaris_i8_check [repeats]
++#define main parity_main
++#include "native_i8_parity.cpp"
++#undef main
++int main(int argc, char** argv) {
++    const int reps = argc > 1 ? std::atoi(argv[1]) : 20;
++    cudaStream_t s;
++    ck(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream");
++    std::mt19937 rng(803);
++    struct C { int gu, dt; int64_t H, FF; };
++    for (const C c : {C{21, 21, 2048, 512}, C{18, 21, 2048, 512}, C{21, 18, 2048, 512}}) {
++        if (!k::native_expert_i8_supported(k::native_expert_layout(c.gu, c.dt, c.H, c.FF))) { std::printf("%s/%s not covered\n", name_of(c.gu), name_of(c.dt)); continue; }
++        Setup S(c.gu, c.dt, c.H, c.FF, 2048, 1, 24, rng, s);
++        const std::vector<std::pair<const char*, std::vector<int>>> plans = {
++            {"mixed", {1, 0, 31, 32, 33, 47, 48, 49, 0, 63, 64, 65, 3, 4, 5, 7, 8, 9, 15, 16, 17}},
++            {"8 each", std::vector<int>(128, 8)}, {"16 each", std::vector<int>(100, 16)}, {"32 each", std::vector<int>(60, 32)},
++            {"48 each", std::vector<int>(40, 48)}, {"64 each", std::vector<int>(30, 64)}, {"96 each", std::vector<int>(20, 96)}};
++        for (const char* tm : {"0", "2", "3"}) {
++            set_env("STRATA_I8_TM", tm);
++            for (const auto& p : plans) {
++                const int ng = S.plan_sizes(p.second, 0, rng, s);
++                const uint64_t h = hash_bits(S.result(true, 0x7F, s));
++                const int ne = S.active_hi;
++                std::vector<double> ms;
++                for (int i = 0; i < 12; ++i) k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, ng, ne, S.xq8, S.scr, S.out, s);   // clocks up
++                ck(cudaStreamSynchronize(s), "warm");
++                for (int r = 0; r < reps; ++r) {
++                    const auto t0 = std::chrono::steady_clock::now();
++                    for (int i = 0; i < 4; ++i) k::native_expert_i8(S.L, S.ptr, S.start, S.n, S.dst, S.tok, ng, ne, S.xq8, S.scr, S.out, s);
++                    ck(cudaStreamSynchronize(s), "sync");
++                    ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 4);
++                }
++                std::sort(ms.begin(), ms.end());
++                std::printf("%-7s/%-6s %4lldx%-4lld tm%s %-8s groups %3d entries %4d  hash %016llx  %7.3f ms\n", name_of(c.gu), name_of(c.dt), (long long) c.H,
++                            (long long) c.FF, tm, p.first, ng, ne, (unsigned long long) h, ms[ms.size() / 2]);
++            }
++        }
++    }
++    return 0;
++}
+--- a/engine/src/prefill/gemm.cu
++++ b/engine/src/prefill/gemm.cu
+@@ -1,4 +1,7 @@
+ // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
++#if defined(STRATA_HIP_GFX906)
++#include "polaris/polaris_gemm.hpp"
++#endif
+ #include "strata/prefill/gemm.hpp"
+ #if !defined(__HIPCC__)
+ #include "dense_dp4a.cuh"
+@@ -1850,6 +1853,9 @@
+     if (!x_f16 && N >= 8192 && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_GEMM_BF16", true) &&
+         r9700_gemm::try_launch<true>(X, ldx ? ldx : K, W, Y, ldy, T, N, K, beta, stream_)) return;
+ #endif
++#if defined(STRATA_HIP_GFX906)
++    if (alpha == 1.0f && polaris_gemm(stream_, true, X, W, Y, T, N, K, ldx ? ldx : K, ldy, beta)) return;
++#endif
+     // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
+     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
+                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
+@@ -1893,6 +1899,10 @@
+                            int64_t T, int64_t N, int64_t K) {
+     if (T <= 0 || N <= 0 || !h) return;
+     const float alpha = 1.0f, beta = 0.0f;
++#if defined(STRATA_HIP_GFX906)
++    if (hipStream_t st = nullptr; hipblasGetStream((hipblasHandle_t) h, &st) == HIPBLAS_STATUS_SUCCESS &&
++        polaris_gemm(st, false, X, W, Y, T, N, K, K, N, beta)) return;
++#endif
+     ck(cublasGemmEx((cublasHandle_t) h, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W, CUDA_R_16F,
+                     (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) N, CUBLAS_COMPUTE_32F,
+                     CUBLAS_GEMM_DEFAULT),
+@@ -2041,6 +2051,9 @@
+         cudaGetLastError();   // no room for the copies: the FP16 call below
+     }
+ #endif
++#if defined(STRATA_HIP_GFX906)
++    if (alpha == 1.0f && polaris_gemm(stream_, false, X, W, Y, T, N, K, K, ldy, beta)) return;
++#endif
+ #if defined(__HIPCC__)
+     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
+ #endif
+--- /dev/null
++++ b/engine/src/prefill/polaris/gfx803_sgemm.h
+@@ -0,0 +1,2411 @@
++// Replacement GEMM kernels for gfx803, used by sgemm_shim.cpp in place of
++// rocBLAS/Tensile's own kernels: fp32, and the same kernels with fp16 storage
++// and fp32 arithmetic for the fp16 calls the shim takes over (see its header).
++//
++// WHY
++// ---
++// These kernels are faster than rocBLAS's own on gfx803. With ROCm 10.2's
++// rocBLAS built for gfx803, fp32 GEMMs in the TN layout that nn.Linear issues
++// run 2.4-2.9x slower through Tensile than here (1.3-1.7 against 3.2-4.7
++// TFLOPS on SD1.5/SDXL's linear shapes) and fp16 ones 1.7-2.3x slower; both
++// give right results. Measured through PyTorch on an RX 590
++// (docs/migration/results/a4.md, section 8).
++//
++// Tensile's results were wrong on gfx803 on the stock runtime (measured on
++// ROCm 6.4.4; rocBLAS built from rocm-5.7.0, the last release that supported
++// gfx803, did the same): the first call on a fresh handle right, later calls
++// intermittently wrong in ~1% to ~100% of output elements, for every shape
++// class tried (8x8x8, 40x72x800, 128x128x1024, 512^3, 768x768x3072) and all 55
++// solutions rocblas_gemm_ex_get_solutions returns, with
++// rocblas_status_success. The cause is the per-CU vector L1 cache, which the
++// stock runtime does not drop between kernel dispatches on gfx7/8: a kernel
++// that reads memory rocBLAS's pool, a copy or a split-K GEMM's partners have
++// just rewritten can be served the old contents from stale lines.
++// patches/clr/clr-gfx8-tc-invalidate-10.2.patch fixes that in libamdhip64, and
++// with it rocBLAS's own Tensile path is right on every shape tried (the same
++// 138 calls as these kernels, a4.md section 3). These kernels use no split-K
++// and no scratch memory, so they were right on the stock runtime as well:
++// without them and without the cache fix, SD1.5 LoRA training on gfx803
++// trained on wrong numbers (attention backward, torch.bmm/baddbmm at 8x64x64,
++// d=160, wrong on 4 or 5 of 5 runs; loss near 3-4 instead of 0.1-0.2).
++//
++// WHAT
++// ----
++// Two tile routines, both 16x16-thread workgroups with A and B staged through
++// LDS one 16-deep K slice at a time, and no split-K and no scratch memory:
++//   gfx803_sgemm_tile:      a 16x16 tile of C, one output per thread.
++//   gfx803_sgemm_tile_p<P>: a (16P)x(16P) tile of C, a PxP block of outputs
++//                           per thread; P = 2 and P = 4 are used.
++// gfx803_sgemm_tile_p_fast and gfx803_sgemm_tile_p2_fast are the same 64x64
++// and 32x32 tiles with B not transposed, which is most of what PyTorch
++// issues; see the comment at gfx803_sgemm_tile_p_fast.
++// gfx803_sgemm_tile_g is the same tile again for the transposed layouts that
++// rocBLAS sees from nn.Linear and its weight gradients; see the comment there.
++// All of them take fp32 or fp16 operands (E below): fp16 values are widened to
++// fp32 when they are stored to LDS (gfx803_stage_d says why not earlier), so
++// LDS, the multiply-adds and the sums are the fp32 kernel's, and C is rounded
++// to fp16 once. Polaris has no packed fp16 arithmetic, so fp16 cannot be
++// faster per multiply-add than fp32; what
++// the fp16 path gains is the kernel itself. rocBLAS's fp16 kernels for gfx803
++// keep fp16 in LDS and widen inside the inner loop (10 v_cvt_f32_f16 per 16
++// v_mac_f32 in its 128x32 tile) and load operands as 2-byte flat_load_ushort,
++// which is why they run SD1.5/SDXL's linears 1.3-1.9x slower than the fp32
++// kernels here (2560x8192x320: 3.0 against 4.1 TFLOPS). Widening 16 values per
++// 512 multiply-adds at the LDS store costs about 3%.
++// gfx803_w_kernel computes a 64x64 (or 64x32) tile with one wavefront, an 8x8
++// (or 8x4) block per thread, and no barrier; it takes the fp16 batched calls
++// that gfx803_w_applies picks from the 64x64 tiles.
++// gfx803_w2_kernel computes a 64x128 (or 64x64) tile with two wavefronts
++// sharing the A piece; it takes the TN calls (nn.Linear, llama.cpp's prompt
++// matmuls) that gfx803_w2_pick_bn picks.
++// gfx803_sgemm_small_n_kernel takes GEMMs with at most 8 columns of C and
++// op(A) = T, a token-by-token decode step's nn.Linear, as a GEMV; it sums in
++// a different order than the tiles (see the comment there).
++// Every output accumulates the same products in the same order in all the
++// tiles, so they return bit-identical results and gfx803_sgemm_pick_tile picks
++// a tile size on speed alone. Each serves two entry points: a single GEMM,
++// and a strided-batched one with the batch index in blockIdx.z and each
++// matrix offset by its stride.
++//
++// The one-output-per-thread tile alone reaches 1.1-1.2 TFLOPS on an RX 590,
++// about stock rocBLAS's speed, and spent 88% of SD1.5 LoRA training's GPU time
++// at that rate. The larger tiles read each LDS value into P*P multiply-adds
++// instead of one; the 64x64 tile reaches 2.5-3 TFLOPS on the large
++// conv-as-GEMM and linear shapes (512x4608x8192: 33.7 -> 13.1 ms), and the
++// 32x32 tile serves the shapes with too few 64x64 tiles to fill the card
++// (1280-channel convs at the smallest latent size, LoRA's rank-8 GEMMs).
++// Training steps drop from 7.8 to about 4.3 s. The fast variants take the
++// large shapes to 3.8-4.8 TFLOPS (2048^3: 3.3 -> 4.8; 320x4096x2880:
++// 3.0 -> 4.35).
++//
++// Memory access is laid out for the column-major operands rocBLAS passes: see
++// the comment in gfx803_sgemm_tile. Arranged the other way, a leading
++// dimension of 4096 or 8192 floats put whole wavefronts and every concurrent
++// workgroup on one DRAM channel: attention scores at 4096 tokens took 214 ms
++// (11 ms at 4100 tokens), and MIOpen's GEMM-based 3x3 convolutions ran 6-9x
++// slower.
++//
++// Launchers split the work into launches the hardware can take (C's columns
++// over the grid Y limit, the batch over grid Z) and return hipError_t, so a
++// launch that still fails reaches the shim, which falls back to rocBLAS.
++#pragma once
++// Changed for strata-gfx803: C is always fp32 (gfx803_out), and A / B may also be BF16.
++template <typename> using gfx803_out = float;
++#include <hip/hip_runtime.h>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <map>
++#include <mutex>
++#include <utility>
++#include <type_traits>
++
++#define GFX803_SGEMM_TILE 16
++#define GFX803_SGEMM_MAX_GRID_YZ 65535
++
++// C[MxN] = alpha * op(A) * op(B) + beta * C, column-major storage (BLAS/
++// rocBLAS convention), matching rocblas_sgemm/rocblas_gemm_ex semantics:
++//   transA/transB: false = N (no transpose), true = T (transpose)
++//   A is (transA ? K x M : M x K) with leading dimension lda, column-major
++//   B is (transB ? N x K : K x N) with leading dimension ldb, column-major
++//   C is M x N with leading dimension ldc, column-major
++template <typename T>
++__device__ __forceinline__ void gfx803_sgemm_tile(int M, int N, int K,
++                                                  float alpha,
++                                                  const T* __restrict__ A, int lda, bool transA,
++                                                  const T* __restrict__ B, int ldb, bool transB,
++                                                  float beta,
++                                                  gfx803_out<T>* __restrict__ C, int ldc) {
++    // threadIdx.x always walks the dimension that is contiguous in memory:
++    // C's rows (column-major), and for each operand whichever of its two
++    // indices is contiguous given its transpose flag. With the lanes of a
++    // wavefront striding by the leading dimension instead, a leading
++    // dimension of 4096 or 8192 floats puts all 16 lanes in one DRAM channel
++    // and serializes them: attention scores at 4096 tokens ran 18x slower
++    // than at 4100. The +1 columns keep the transposed LDS accesses (As[tx][k]
++    // reads, Bs[tx][ty] writes) free of bank conflicts. Each output still
++    // accumulates the same products in the same order, so results are
++    // bit-identical to the row-walking layout.
++    __shared__ float As[GFX803_SGEMM_TILE][GFX803_SGEMM_TILE + 1];
++    __shared__ float Bs[GFX803_SGEMM_TILE][GFX803_SGEMM_TILE + 1];
++
++    // Grid x walks row tiles for the same reason one level up: workgroups
++    // dispatched together then write neighbouring rows of the same columns.
++    // Walking column tiles instead put concurrent workgroups 16*ldc floats
++    // apart (256 KiB at ldc 4096), all in the same channel.
++    int tx = threadIdx.x, ty = threadIdx.y;
++    int row0 = blockIdx.x * GFX803_SGEMM_TILE;
++    int col0 = blockIdx.y * GFX803_SGEMM_TILE;
++    int row = row0 + tx; // 0..M-1 (C row index)
++    int col = col0 + ty; // 0..N-1 (C col index)
++
++    float acc = 0.0f;
++    int n_tiles = (K + GFX803_SGEMM_TILE - 1) / GFX803_SGEMM_TILE;
++
++    for (int t = 0; t < n_tiles; t++) {
++        int k0 = t * GFX803_SGEMM_TILE;
++
++        // As[r][k] = op(A)(row0 + r, k0 + k)
++        // transA=false: A physically MxK, op(A)(row,k) = A[k*lda + row]; rows contiguous
++        // transA=true:  A physically KxM, op(A)(row,k) = A[row*lda + k]; k contiguous
++        {
++            int r = transA ? ty : tx;
++            int k = transA ? tx : ty;
++            int gr = row0 + r, gk = k0 + k;
++            As[r][k] = (gr < M && gk < K)
++                ? static_cast<float>(transA ? A[(size_t)gr * lda + gk] : A[(size_t)gk * lda + gr])
++                : 0.0f;
++        }
++
++        // Bs[k][c] = op(B)(k0 + k, col0 + c)
++        // transB=false: B physically KxN, op(B)(k,col) = B[col*ldb + k]; k contiguous
++        // transB=true:  B physically NxK, op(B)(k,col) = B[k*ldb + col]; cols contiguous
++        {
++            int k = transB ? ty : tx;
++            int c = transB ? tx : ty;
++            int gk = k0 + k, gc = col0 + c;
++            Bs[k][c] = (gc < N && gk < K)
++                ? static_cast<float>(transB ? B[(size_t)gk * ldb + gc] : B[(size_t)gc * ldb + gk])
++                : 0.0f;
++        }
++
++        __syncthreads();
++
++        #pragma unroll
++        for (int k = 0; k < GFX803_SGEMM_TILE; k++) {
++            acc += As[tx][k] * Bs[k][ty];
++        }
++        __syncthreads();
++    }
++
++    if (row < M && col < N) {
++        size_t idx = (size_t)col * ldc + row;
++        C[idx] = static_cast<gfx803_out<T>>(alpha * acc + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++    }
++}
++
++#define GFX803_SGEMM_BIG_K 16
++
++template <int P> struct gfx803_vec;
++template <> struct gfx803_vec<2> {
++    typedef float2 type;
++    static __device__ __forceinline__ void unpack(type v, float* o) { o[0] = v.x; o[1] = v.y; }
++};
++template <> struct gfx803_vec<4> {
++    typedef float4 type;
++    static __device__ __forceinline__ void unpack(type v, float* o) {
++        o[0] = v.x; o[1] = v.y; o[2] = v.z; o[3] = v.w;
++    }
++};
++
++// Four or two consecutive operand values as one global load, widened to fp32.
++// For fp16 that is one 8- or 4-byte load (flat_load_dwordx2/dword) and one
++// v_cvt_f32_f16 per value, two of them SDWA on the high halves. gfx8 runs with
++// SH_MEM_CONFIG in unaligned mode under amdkfd, and the compiler emits the
++// same single load for a 2-byte-aligned address, so an odd K, leading
++// dimension or offset needs no scalar path; edge tiles use the guarded scalar
++// loads in the callers.
++template <typename E> struct gfx803_ld;
++template <> struct gfx803_ld<float> {
++    static __device__ __forceinline__ void v4(const float* p, float4& o) { o = *reinterpret_cast<const float4*>(p); }
++    static __device__ __forceinline__ void v2(const float* p, float2& o) { o = *reinterpret_cast<const float2*>(p); }
++};
++template <> struct gfx803_ld<_Float16> {
++    typedef _Float16 h4 __attribute__((ext_vector_type(4)));
++    typedef _Float16 h2 __attribute__((ext_vector_type(2)));
++    static __device__ __forceinline__ void v4(const _Float16* p, float4& o) {
++        h4 v = *reinterpret_cast<const h4*>(p);
++        o = make_float4(v.x, v.y, v.z, v.w);
++    }
++    static __device__ __forceinline__ void v2(const _Float16* p, float2& o) {
++        h2 v = *reinterpret_cast<const h2*>(p);
++        o = make_float2(v.x, v.y);
++    }
++};
++template <> struct gfx803_ld<__bf16> {
++    typedef __bf16 h4 __attribute__((ext_vector_type(4)));
++    typedef __bf16 h2 __attribute__((ext_vector_type(2)));
++    static __device__ __forceinline__ void v4(const __bf16* p, float4& o) {
++        h4 v = *reinterpret_cast<const h4*>(p);
++        o = make_float4(v.x, v.y, v.z, v.w);
++    }
++    static __device__ __forceinline__ void v2(const __bf16* p, float2& o) {
++        h2 v = *reinterpret_cast<const h2*>(p);
++        o = make_float2(v.x, v.y);
++    }
++};
++
++// Same contract as gfx803_sgemm_tile, for a (16*P)x(16*P) tile of C: each of
++// the 16x16 threads owns a PxP block of outputs (rows P*tx.., cols P*ty..), so
++// every pair of values read from LDS feeds P*P multiply-adds instead of one.
++// Each output still accumulates its K products one at a time in increasing k,
++// so the result is bit-identical to gfx803_sgemm_tile's.
++template <int P, typename E>
++__device__ __forceinline__ void gfx803_sgemm_tile_p(int M, int N, int K,
++                                                    float alpha,
++                                                    const E* __restrict__ A, int lda, bool transA,
++                                                    const E* __restrict__ B, int ldb, bool transB,
++                                                    float beta,
++                                                    gfx803_out<E>* __restrict__ C, int ldc) {
++    constexpr int T = 16 * P, KT = GFX803_SGEMM_BIG_K;
++    constexpr int LOADS = T * KT / 256;
++    typedef typename gfx803_vec<P>::type vec;
++    // k-major so a thread's P rows (or columns) for one k are one aligned
++    // vector. The +4 keeps that alignment and spreads the transposed-operand
++    // writes (16 k values of one row per 16 lanes) over more banks.
++    __shared__ float As[KT][T + 4];
++    __shared__ float Bs[KT][T + 4];
++
++    const int tx = threadIdx.x, ty = threadIdx.y;
++    const int tid = ty * 16 + tx;
++    const int row0 = blockIdx.x * T;
++    const int col0 = blockIdx.y * T;
++
++    // The 256 threads fetch each Tx16 operand slice so that consecutive
++    // lanes read consecutive addresses whichever index is contiguous, for the
++    // same DRAM-channel reason as in gfx803_sgemm_tile.
++    float pa[LOADS], pb[LOADS];
++    auto a_rk = [&](int lin, int& r, int& k) {
++        if (transA) { r = lin / KT; k = lin % KT; } else { r = lin % T; k = lin / T; }
++    };
++    auto b_ck = [&](int lin, int& c, int& k) {
++        if (transB) { c = lin % T; k = lin / T; } else { c = lin / KT; k = lin % KT; }
++    };
++    auto fetch = [&](int k0) {
++        #pragma unroll
++        for (int i = 0; i < LOADS; i++) {
++            int r, c, k;
++            a_rk(tid + 256 * i, r, k);
++            int gr = row0 + r, gk = k0 + k;
++            pa[i] = (gr < M && gk < K)
++                ? static_cast<float>(transA ? A[(size_t)gr * lda + gk] : A[(size_t)gk * lda + gr])
++                : 0.0f;
++            b_ck(tid + 256 * i, c, k);
++            int gc = col0 + c;
++            gk = k0 + k;
++            pb[i] = (gc < N && gk < K)
++                ? static_cast<float>(transB ? B[(size_t)gk * ldb + gc] : B[(size_t)gc * ldb + gk])
++                : 0.0f;
++        }
++    };
++
++    float acc[P][P];
++    #pragma unroll
++    for (int i = 0; i < P; i++)
++        #pragma unroll
++        for (int j = 0; j < P; j++) acc[i][j] = 0.0f;
++
++    const int n_tiles = (K + KT - 1) / KT;
++    fetch(0);
++    for (int t = 0; t < n_tiles; t++) {
++        #pragma unroll
++        for (int i = 0; i < LOADS; i++) {
++            int r, c, k;
++            a_rk(tid + 256 * i, r, k);
++            As[k][r] = pa[i];
++            b_ck(tid + 256 * i, c, k);
++            Bs[k][c] = pb[i];
++        }
++        __syncthreads();
++        // The next slice's global loads are issued before this slice's math
++        // so their latency hides behind it.
++        if (t + 1 < n_tiles) fetch((t + 1) * KT);
++
++        float av[2][P], bv[2][P];
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[0][tx * P]), av[0]);
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[0][ty * P]), bv[0]);
++
++        #pragma unroll
++        for (int k = 0; k < KT; k++) {
++            int cur = k & 1;
++            int nxt = (k + 1) & 1;
++            if (k + 1 < KT) {
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[k + 1][tx * P]), av[nxt]);
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[k + 1][ty * P]), bv[nxt]);
++            }
++            #pragma unroll
++            for (int i = 0; i < P; i++)
++                #pragma unroll
++                for (int j = 0; j < P; j++) acc[i][j] += av[cur][i] * bv[cur][j];
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < P; j++) {
++        int col = col0 + ty * P + j;
++        #pragma unroll
++        for (int i = 0; i < P; i++) {
++            int row = row0 + tx * P + i;
++            if (row < M && col < N) {
++                size_t idx = (size_t)col * ldc + row;
++                C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++            }
++        }
++    }
++}
++
++template <typename T>
++__global__ void gfx803_sgemm_kernel(int M, int N, int K,
++                                    float alpha,
++                                    const T* __restrict__ A, int lda, bool transA,
++                                    const T* __restrict__ B, int ldb, bool transB,
++                                    float beta,
++                                    gfx803_out<T>* __restrict__ C, int ldc) {
++    gfx803_sgemm_tile(M, N, K, alpha, A, lda, transA, B, ldb, transB, beta, C, ldc);
++}
++
++template <typename T>
++__global__ void gfx803_sgemm_strided_batched_kernel(int M, int N, int K,
++                                                    float alpha,
++                                                    const T* __restrict__ A, int lda,
++                                                    int64_t strideA, bool transA,
++                                                    const T* __restrict__ B, int ldb,
++                                                    int64_t strideB, bool transB,
++                                                    float beta,
++                                                    gfx803_out<T>* __restrict__ C, int ldc,
++                                                    int64_t strideC) {
++    const int64_t b = (int64_t)blockIdx.z;
++    gfx803_sgemm_tile(M, N, K, alpha,
++                      A + b * strideA, lda, transA,
++                      B + b * strideB, ldb, transB,
++                      beta,
++                      C + b * strideC, ldc);
++}
++
++template <int P, typename T>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p_kernel(int M, int N, int K,
++                      float alpha,
++                      const T* __restrict__ A, int lda, bool transA,
++                      const T* __restrict__ B, int ldb, bool transB,
++                      float beta,
++                      gfx803_out<T>* __restrict__ C, int ldc) {
++    gfx803_sgemm_tile_p<P, T>(M, N, K, alpha, A, lda, transA, B, ldb, transB, beta, C, ldc);
++}
++
++template <int P, typename T>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p_strided_batched_kernel(int M, int N, int K,
++                                      float alpha,
++                                      const T* __restrict__ A, int lda,
++                                      int64_t strideA, bool transA,
++                                      const T* __restrict__ B, int ldb,
++                                      int64_t strideB, bool transB,
++                                      float beta,
++                                      gfx803_out<T>* __restrict__ C, int ldc,
++                                      int64_t strideC) {
++    const int64_t b = (int64_t)blockIdx.z;
++    gfx803_sgemm_tile_p<P, T>(M, N, K, alpha,
++                           A + b * strideA, lda, transA,
++                           B + b * strideB, ldb, transB,
++                           beta,
++                           C + b * strideC, ldc);
++}
++
++// gfx803_sgemm_tile_p spends part of every K step waiting: each thread reads
++// its next A and B values from LDS and then has nothing to do until they
++// arrive. Here the reads for step k+1 are issued before the multiply-adds of
++// step k (av/bv double-buffered), so the LDS latency overlaps arithmetic.
++// With A not transposed its column is contiguous along M, so a thread fetches
++// four rows with one float4 global load and stores them with one LDS write.
++// B is staged with consecutive lanes on consecutive K, its contiguous
++// dimension when B is not transposed; with B transposed that dimension is N
++// and the same mapping would stride every lane by ldb, so transposed-B calls
++// keep gfx803_sgemm_tile_p. TransA is a template parameter so the fetch has
++// no runtime branch on layout. The wide loads need no alignment (see
++// gfx803_ld), and edge tiles fall back to guarded scalar loads.
++template <int P, bool TransA, typename E, bool D = false>
++__device__ __forceinline__ void gfx803_sgemm_tile_p_fast(int M, int N, int K,
++                                                          float alpha,
++                                                          const E* __restrict__ A, int lda,
++                                                          const E* __restrict__ B, int ldb,
++                                                          float beta,
++                                                          gfx803_out<E>* __restrict__ C, int ldc) {
++    constexpr int T = 16 * P, KT = GFX803_SGEMM_BIG_K;
++    typedef typename gfx803_vec<P>::type vec;
++    __shared__ float As[KT][T + 4];
++    __shared__ float Bs[KT][T + 4];
++
++    const int tx = threadIdx.x, ty = threadIdx.y;
++    const int tid = ty * 16 + tx;
++    const int row0 = blockIdx.x * T;
++    const int col0 = blockIdx.y * T;
++
++    int k_a, r_a, gr_a;
++    if constexpr (!TransA) {
++        k_a = tid >> 4;
++        r_a = (tid & 15) << 2;
++        gr_a = row0 + r_a;
++    } else {
++        r_a = tid >> 2;
++        k_a = (tid & 3) << 2;
++        gr_a = row0 + r_a;
++    }
++
++    const int k_b = tid & 15;
++    const int c_b_base = tid >> 4;
++
++    float4 pa_vec;
++    float pb[4];
++    // Raw fp16 operands for D: see gfx803_stage_d for why the widening waits
++    // for the LDS store.
++    typedef E e4 __attribute__((ext_vector_type(4)));
++    e4 pa_raw;
++    E pb_raw[4];
++    auto fetch_d = [&](int k0) {
++        const int gk_a = k0 + k_a;
++        if constexpr (!TransA) {
++            const E* p = A + (size_t)gk_a * lda + gr_a;
++            if (gr_a + 3 < M && gk_a < K) {
++                pa_raw = *reinterpret_cast<const e4*>(p);
++            } else {
++                #pragma unroll
++                for (int e = 0; e < 4; e++) pa_raw[e] = (gr_a + e < M && gk_a < K) ? p[e] : E{};
++            }
++        } else {
++            const E* p = A + (size_t)gr_a * lda + gk_a;
++            if (gr_a < M && gk_a + 3 < K) {
++                pa_raw = *reinterpret_cast<const e4*>(p);
++            } else {
++                #pragma unroll
++                for (int e = 0; e < 4; e++) pa_raw[e] = (gr_a < M && gk_a + e < K) ? p[e] : E{};
++            }
++        }
++        const int gk = k0 + k_b;
++        #pragma unroll
++        for (int i = 0; i < 4; i++) {
++            const int gc = col0 + c_b_base + 16 * i;
++            pb_raw[i] = (gc < N && gk < K) ? B[(size_t)gc * ldb + gk] : E{};
++        }
++    };
++
++    auto fetch = [&](int k0) {
++        int gk_a = k0 + k_a;
++        if constexpr (!TransA) {
++            if (gr_a + 3 < M && gk_a < K) {
++                gfx803_ld<E>::v4(&A[(size_t)gk_a * lda + gr_a], pa_vec);
++            } else {
++                pa_vec = make_float4(
++                    (gr_a + 0 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 0]) : 0.0f,
++                    (gr_a + 1 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 1]) : 0.0f,
++                    (gr_a + 2 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 2]) : 0.0f,
++                    (gr_a + 3 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 3]) : 0.0f
++                );
++            }
++        } else {
++            if (gr_a < M && gk_a + 3 < K) {
++                gfx803_ld<E>::v4(&A[(size_t)gr_a * lda + gk_a], pa_vec);
++            } else {
++                pa_vec = make_float4(
++                    (gr_a < M && gk_a + 0 < K) ? static_cast<float>(A[(size_t)gr_a * lda + gk_a + 0]) : 0.0f,
++                    (gr_a < M && gk_a + 1 < K) ? static_cast<float>(A[(size_t)gr_a * lda + gk_a + 1]) : 0.0f,
++                    (gr_a < M && gk_a + 2 < K) ? static_cast<float>(A[(size_t)gr_a * lda + gk_a + 2]) : 0.0f,
++                    (gr_a < M && gk_a + 3 < K) ? static_cast<float>(A[(size_t)gr_a * lda + gk_a + 3]) : 0.0f
++                );
++            }
++        }
++
++        int gk = k0 + k_b;
++        #pragma unroll
++        for (int i = 0; i < 4; i++) {
++            int gc = col0 + c_b_base + 16 * i;
++            pb[i] = (gc < N && gk < K) ? static_cast<float>(B[(size_t)gc * ldb + gk]) : 0.0f;
++        }
++    };
++
++    float acc[P][P];
++    #pragma unroll
++    for (int i = 0; i < P; i++)
++        #pragma unroll
++        for (int j = 0; j < P; j++) acc[i][j] = 0.0f;
++
++    const int n_tiles = (K + KT - 1) / KT;
++    auto fetch_any = [&](int k0) {
++        if constexpr (D) fetch_d(k0); else fetch(k0);
++    };
++    fetch_any(0);
++    for (int t = 0; t < n_tiles; t++) {
++        if constexpr (D) {
++            if constexpr (!TransA) {
++                *reinterpret_cast<float4*>(&As[k_a][r_a]) =
++                    make_float4(static_cast<float>(pa_raw[0]), static_cast<float>(pa_raw[1]),
++                                static_cast<float>(pa_raw[2]), static_cast<float>(pa_raw[3]));
++            } else {
++                #pragma unroll
++                for (int e = 0; e < 4; e++) As[k_a + e][r_a] = static_cast<float>(pa_raw[e]);
++            }
++            #pragma unroll
++            for (int i = 0; i < 4; i++) Bs[k_b][c_b_base + 16 * i] = static_cast<float>(pb_raw[i]);
++        } else {
++            if constexpr (!TransA) {
++                *reinterpret_cast<float4*>(&As[k_a][r_a]) = pa_vec;
++            } else {
++                As[k_a + 0][r_a] = pa_vec.x;
++                As[k_a + 1][r_a] = pa_vec.y;
++                As[k_a + 2][r_a] = pa_vec.z;
++                As[k_a + 3][r_a] = pa_vec.w;
++            }
++
++            #pragma unroll
++            for (int i = 0; i < 4; i++) {
++                Bs[k_b][c_b_base + 16 * i] = pb[i];
++            }
++        }
++
++        __syncthreads();
++        if (t + 1 < n_tiles) fetch_any((t + 1) * KT);
++
++        float av[2][P], bv[2][P];
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[0][tx * P]), av[0]);
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[0][ty * P]), bv[0]);
++
++        #pragma unroll
++        for (int k = 0; k < KT; k++) {
++            int cur = k & 1;
++            int nxt = (k + 1) & 1;
++            if (k + 1 < KT) {
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[k + 1][tx * P]), av[nxt]);
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[k + 1][ty * P]), bv[nxt]);
++            }
++            #pragma unroll
++            for (int i = 0; i < P; i++)
++                #pragma unroll
++                for (int j = 0; j < P; j++) acc[i][j] += av[cur][i] * bv[cur][j];
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < P; j++) {
++        int col = col0 + ty * P + j;
++        #pragma unroll
++        for (int i = 0; i < P; i++) {
++            int row = row0 + tx * P + i;
++            if (row < M && col < N) {
++                size_t idx = (size_t)col * ldc + row;
++                C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++            }
++        }
++    }
++}
++
++// The 32x32 tile with the scheme of gfx803_sgemm_tile_p_fast. Each thread
++// fetches two values of A and two of B per K slice, so the wide loads are
++// float2.
++template <bool TransA, typename E, bool D = false>
++__device__ __forceinline__ void gfx803_sgemm_tile_p2_fast(int M, int N, int K,
++                                                          float alpha,
++                                                          const E* __restrict__ A, int lda,
++                                                          const E* __restrict__ B, int ldb,
++                                                          float beta,
++                                                          gfx803_out<E>* __restrict__ C, int ldc) {
++    constexpr int P = 2;
++    constexpr int T = 16 * P, KT = GFX803_SGEMM_BIG_K;
++    typedef typename gfx803_vec<P>::type vec;
++    __shared__ float As[KT][T + 4];
++    __shared__ float Bs[KT][T + 4];
++
++    const int tx = threadIdx.x, ty = threadIdx.y;
++    const int tid = ty * 16 + tx;
++    const int row0 = blockIdx.x * T;
++    const int col0 = blockIdx.y * T;
++
++    const int r_a = (tid & 15) << 1;
++    const int k_a = tid >> 4;
++    const int gr_a = row0 + r_a;
++
++    const int c_b = tid >> 3;
++    const int k_b = (tid & 7) << 1;
++    const int gc_b = col0 + c_b;
++
++    float2 pa, pb;
++    typedef E e2 __attribute__((ext_vector_type(2)));
++    e2 pa_raw, pb_raw;
++    auto fetch_d = [&](int k0) {
++        const int gk_a = k0 + k_a;
++        if constexpr (!TransA) {
++            const E* p = A + (size_t)gk_a * lda + gr_a;
++            if (gr_a + 1 < M && gk_a < K) {
++                pa_raw = *reinterpret_cast<const e2*>(p);
++            } else {
++                #pragma unroll
++                for (int e = 0; e < 2; e++) pa_raw[e] = (gr_a + e < M && gk_a < K) ? p[e] : E{};
++            }
++        } else {
++            #pragma unroll
++            for (int e = 0; e < 2; e++)
++                pa_raw[e] = (gr_a + e < M && gk_a < K) ? A[(size_t)(gr_a + e) * lda + gk_a] : E{};
++        }
++        const int gk_b = k0 + k_b;
++        const E* q = B + (size_t)gc_b * ldb + gk_b;
++        if (gc_b < N && gk_b + 1 < K) {
++            pb_raw = *reinterpret_cast<const e2*>(q);
++        } else {
++            #pragma unroll
++            for (int e = 0; e < 2; e++) pb_raw[e] = (gc_b < N && gk_b + e < K) ? q[e] : E{};
++        }
++    };
++
++    // Through the guarded loads alone, pa and pb are written on several merged
++    // paths, and the compiler then waits for the A load to return before it
++    // issues the B load: every K step pays two memory latencies instead of
++    // one. A slice wholly inside A and B takes unguarded loads, which go out
++    // back to back. Small-m GEMMs (m = 64 is 2 x 40 workgroups at n = 1280)
++    // run too few waves to hide the second latency. Each output sums the same
++    // products in the same order on both paths, so results do not change.
++    const bool interior = row0 + T <= M && col0 + T <= N;
++    auto fetch = [&](int k0) {
++        int gk_a = k0 + k_a;
++        if (interior && k0 + KT <= K) {
++            if constexpr (!TransA) {
++                gfx803_ld<E>::v2(&A[(size_t)gk_a * lda + gr_a], pa);
++            } else {
++                pa = make_float2(static_cast<float>(A[(size_t)(gr_a + 0) * lda + gk_a]),
++                                 static_cast<float>(A[(size_t)(gr_a + 1) * lda + gk_a]));
++            }
++            gfx803_ld<E>::v2(&B[(size_t)gc_b * ldb + k0 + k_b], pb);
++            return;
++        }
++        if constexpr (!TransA) {
++            if (gr_a + 1 < M && gk_a < K) {
++                gfx803_ld<E>::v2(&A[(size_t)gk_a * lda + gr_a], pa);
++            } else {
++                pa = make_float2(
++                    (gr_a + 0 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 0]) : 0.0f,
++                    (gr_a + 1 < M && gk_a < K) ? static_cast<float>(A[(size_t)gk_a * lda + gr_a + 1]) : 0.0f
++                );
++            }
++        } else {
++            pa = make_float2(
++                (gr_a + 0 < M && gk_a < K) ? static_cast<float>(A[(size_t)(gr_a + 0) * lda + gk_a]) : 0.0f,
++                (gr_a + 1 < M && gk_a < K) ? static_cast<float>(A[(size_t)(gr_a + 1) * lda + gk_a]) : 0.0f
++            );
++        }
++
++        int gk_b = k0 + k_b;
++        if (gc_b < N && gk_b + 1 < K) {
++            gfx803_ld<E>::v2(&B[(size_t)gc_b * ldb + gk_b], pb);
++        } else {
++            pb = make_float2(
++                (gc_b < N && gk_b + 0 < K) ? static_cast<float>(B[(size_t)gc_b * ldb + gk_b + 0]) : 0.0f,
++                (gc_b < N && gk_b + 1 < K) ? static_cast<float>(B[(size_t)gc_b * ldb + gk_b + 1]) : 0.0f
++            );
++        }
++    };
++
++    float acc[P][P];
++    #pragma unroll
++    for (int i = 0; i < P; i++)
++        #pragma unroll
++        for (int j = 0; j < P; j++) acc[i][j] = 0.0f;
++
++    const int n_tiles = (K + KT - 1) / KT;
++    auto fetch_any = [&](int k0) {
++        if constexpr (D) fetch_d(k0); else fetch(k0);
++    };
++    fetch_any(0);
++    for (int t = 0; t < n_tiles; t++) {
++        if constexpr (D) {
++            *reinterpret_cast<float2*>(&As[k_a][r_a]) =
++                make_float2(static_cast<float>(pa_raw[0]), static_cast<float>(pa_raw[1]));
++            Bs[k_b + 0][c_b] = static_cast<float>(pb_raw[0]);
++            Bs[k_b + 1][c_b] = static_cast<float>(pb_raw[1]);
++        } else {
++            *reinterpret_cast<float2*>(&As[k_a][r_a]) = pa;
++
++            Bs[k_b + 0][c_b] = pb.x;
++            Bs[k_b + 1][c_b] = pb.y;
++        }
++
++        __syncthreads();
++        if (t + 1 < n_tiles) fetch_any((t + 1) * KT);
++
++        float av[2][P], bv[2][P];
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[0][tx * P]), av[0]);
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[0][ty * P]), bv[0]);
++
++        #pragma unroll
++        for (int k = 0; k < KT; k++) {
++            int cur = k & 1;
++            int nxt = (k + 1) & 1;
++            if (k + 1 < KT) {
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[k + 1][tx * P]), av[nxt]);
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[k + 1][ty * P]), bv[nxt]);
++            }
++            #pragma unroll
++            for (int i = 0; i < P; i++)
++                #pragma unroll
++                for (int j = 0; j < P; j++) acc[i][j] += av[cur][i] * bv[cur][j];
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < P; j++) {
++        int col = col0 + ty * P + j;
++        #pragma unroll
++        for (int i = 0; i < P; i++) {
++            int row = row0 + tx * P + i;
++            if (row < M && col < N) {
++                size_t idx = (size_t)col * ldc + row;
++                C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++            }
++        }
++    }
++}
++
++template <int P, bool TransA, typename T, bool D = false>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p_fast_kernel(int M, int N, int K,
++                           float alpha,
++                           const T* __restrict__ A, int lda,
++                           const T* __restrict__ B, int ldb,
++                           float beta,
++                           gfx803_out<T>* __restrict__ C, int ldc) {
++    gfx803_sgemm_tile_p_fast<P, TransA, T, D>(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
++}
++
++template <int P, bool TransA, typename T, bool D = false>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p_strided_batched_fast_kernel(int M, int N, int K,
++                                           float alpha,
++                                           const T* __restrict__ A, int lda,
++                                           int64_t strideA,
++                                           const T* __restrict__ B, int ldb,
++                                           int64_t strideB,
++                                           float beta,
++                                           gfx803_out<T>* __restrict__ C, int ldc,
++                                           int64_t strideC) {
++    const int64_t b = (int64_t)blockIdx.z;
++    gfx803_sgemm_tile_p_fast<P, TransA, T, D>(M, N, K, alpha,
++                                             A + b * strideA, lda,
++                                             B + b * strideB, ldb,
++                                             beta,
++                                             C + b * strideC, ldc);
++}
++
++template <bool TransA, typename T, bool D = false>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p2_fast_kernel(int M, int N, int K,
++                            float alpha,
++                            const T* __restrict__ A, int lda,
++                            const T* __restrict__ B, int ldb,
++                            float beta,
++                            gfx803_out<T>* __restrict__ C, int ldc) {
++    gfx803_sgemm_tile_p2_fast<TransA, T, D>(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc);
++}
++
++template <bool TransA, typename T, bool D = false>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_p2_strided_batched_fast_kernel(int M, int N, int K,
++                                            float alpha,
++                                            const T* __restrict__ A, int lda,
++                                            int64_t strideA,
++                                            const T* __restrict__ B, int ldb,
++                                            int64_t strideB,
++                                            float beta,
++                                            gfx803_out<T>* __restrict__ C, int ldc,
++                                            int64_t strideC) {
++    const int64_t b = (int64_t)blockIdx.z;
++    gfx803_sgemm_tile_p2_fast<TransA, T, D>(M, N, K, alpha,
++                                            A + b * strideA, lda,
++                                            B + b * strideB, ldb,
++                                            beta,
++                                            C + b * strideC, ldc);
++}
++
++// One operand's Kx(16P) slice for gfx803_sgemm_tile_g, staged into LDS as
++// Xs[k][m] (k-major, as the multiply-add loop reads it). KC: the operand's
++// contiguous index is K (A transposed, B not transposed); otherwise it is the
++// M or N index and a thread moves four rows with one float4 load and one LDS
++// write. A K-contiguous operand is read either as float4 runs along K, with
++// consecutive lanes on consecutive addresses of one row (Scalar = false), or
++// as single values with 16 lanes along K (Scalar = true); which is faster
++// depends on the shape, see gfx803_sgemm_tile_g. Edge slices fall back to
++// guarded scalar loads. E is the storage type (float or _Float16); the LDS
++// slice is fp32 either way.
++template <int TT, int KT, bool KC, bool Scalar, typename E>
++struct gfx803_stage {
++    static constexpr int NV = TT * KT / 4 / 256;
++    static constexpr int NS = TT * KT / 256;
++    static constexpr int KQ = KT / 4;
++    static_assert(NV >= 1 && TT * KT % 1024 == 0, "slice must give every thread whole float4s");
++    float4 v[NV];
++    float s[NS];
++
++    __device__ __forceinline__ void fetch(const E* __restrict__ X, int ld, int rows, int K,
++                                          int idx0, int k0, int tid) {
++        auto at = [](const E* p, bool ok) { return ok ? static_cast<float>(*p) : 0.0f; };
++        if constexpr (KC && Scalar) {
++            #pragma unroll
++            for (int i = 0; i < NS; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + lin / KT, gk = k0 + lin % KT;
++                s[i] = at(X + (size_t)gr * ld + gk, gr < rows && gk < K);
++            }
++        } else if constexpr (KC) {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + lin / KQ, gk = k0 + (lin % KQ) * 4;
++                const E* p = X + (size_t)gr * ld + gk;
++                if (gr < rows && gk + 3 < K) gfx803_ld<E>::v4(p, v[i]);
++                else v[i] = make_float4(at(p + 0, gr < rows && gk + 0 < K), at(p + 1, gr < rows && gk + 1 < K),
++                                        at(p + 2, gr < rows && gk + 2 < K), at(p + 3, gr < rows && gk + 3 < K));
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + (lin % (TT / 4)) * 4, gk = k0 + lin / (TT / 4);
++                const E* p = X + (size_t)gk * ld + gr;
++                if (gr + 3 < rows && gk < K) gfx803_ld<E>::v4(p, v[i]);
++                else v[i] = make_float4(at(p + 0, gr + 0 < rows && gk < K), at(p + 1, gr + 1 < rows && gk < K),
++                                        at(p + 2, gr + 2 < rows && gk < K), at(p + 3, gr + 3 < rows && gk < K));
++            }
++        }
++    }
++
++    template <int S>
++    __device__ __forceinline__ void store(float (*Xs)[S], int tid) const {
++        if constexpr (KC && Scalar) {
++            #pragma unroll
++            for (int i = 0; i < NS; i++) {
++                int lin = tid + 256 * i;
++                Xs[lin % KT][lin / KT] = s[i];
++            }
++        } else if constexpr (KC) {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i, r = lin / KQ, k = (lin % KQ) * 4;
++                Xs[k + 0][r] = v[i].x;
++                Xs[k + 1][r] = v[i].y;
++                Xs[k + 2][r] = v[i].z;
++                Xs[k + 3][r] = v[i].w;
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                *reinterpret_cast<float4*>(&Xs[lin / (TT / 4)][(lin % (TT / 4)) * 4]) = v[i];
++            }
++        }
++    }
++};
++
++// gfx803_stage with the fetched values kept in storage type E until the LDS
++// store widens them. Widened right after the load, an fp16 value makes the
++// compiler wait for that load (s_waitcnt vmcnt(0)) inside the guarded fetch,
++// one load at a time, before the slice's multiply-adds start: the fp16 tiles
++// then pay four or five memory round trips per K slice that nothing in the
++// same wavefront overlaps. Kept raw, a value is first needed at the next
++// slice's LDS store, so the loads stay in flight during the multiply-adds, as
++// they do in the fp32 kernels. The same fp32 values reach LDS, so results are
++// bit-identical.
++template <int TT, int KT, bool KC, bool Scalar, typename E>
++struct gfx803_stage_d {
++    static constexpr int NV = TT * KT / 4 / 256;
++    static constexpr int NS = TT * KT / 256;
++    static constexpr int KQ = KT / 4;
++    static_assert(NV >= 1 && TT * KT % 1024 == 0, "slice must give every thread whole float4s");
++    typedef E e4 __attribute__((ext_vector_type(4)));
++    e4 v[NV];
++    E s[NS];
++
++    __device__ __forceinline__ void fetch(const E* __restrict__ X, int ld, int rows, int K,
++                                          int idx0, int k0, int tid) {
++        auto at = [](const E* p, bool ok) { return ok ? *p : E{}; };
++        if constexpr (KC && Scalar) {
++            #pragma unroll
++            for (int i = 0; i < NS; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + lin / KT, gk = k0 + lin % KT;
++                s[i] = at(X + (size_t)gr * ld + gk, gr < rows && gk < K);
++            }
++        } else if constexpr (KC) {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + lin / KQ, gk = k0 + (lin % KQ) * 4;
++                const E* p = X + (size_t)gr * ld + gk;
++                if (gr < rows && gk + 3 < K) {
++                    v[i] = *reinterpret_cast<const e4*>(p);
++                } else {
++                    #pragma unroll
++                    for (int e = 0; e < 4; e++) v[i][e] = at(p + e, gr < rows && gk + e < K);
++                }
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                int gr = idx0 + (lin % (TT / 4)) * 4, gk = k0 + lin / (TT / 4);
++                const E* p = X + (size_t)gk * ld + gr;
++                if (gr + 3 < rows && gk < K) {
++                    v[i] = *reinterpret_cast<const e4*>(p);
++                } else {
++                    #pragma unroll
++                    for (int e = 0; e < 4; e++) v[i][e] = at(p + e, gr + e < rows && gk < K);
++                }
++            }
++        }
++    }
++
++    template <int S>
++    __device__ __forceinline__ void store(float (*Xs)[S], int tid) const {
++        if constexpr (KC && Scalar) {
++            #pragma unroll
++            for (int i = 0; i < NS; i++) {
++                int lin = tid + 256 * i;
++                Xs[lin % KT][lin / KT] = static_cast<float>(s[i]);
++            }
++        } else if constexpr (KC) {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i, r = lin / KQ, k = (lin % KQ) * 4;
++                #pragma unroll
++                for (int e = 0; e < 4; e++) Xs[k + e][r] = static_cast<float>(v[i][e]);
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < NV; i++) {
++                int lin = tid + 256 * i;
++                *reinterpret_cast<float4*>(&Xs[lin / (TT / 4)][(lin % (TT / 4)) * 4]) =
++                    make_float4(static_cast<float>(v[i][0]), static_cast<float>(v[i][1]),
++                                static_cast<float>(v[i][2]), static_cast<float>(v[i][3]));
++            }
++        }
++    }
++};
++// gfx803_sgemm_tile_p_fast for the transposed layouts. nn.Linear reaches
++// rocBLAS as op(A) = T, op(B) = N (40% of an SD1.5 step's GEMM FLOPs) and its
++// weight gradient as op(A) = N, op(B) = T; gfx803_sgemm_tile_p_fast stages a
++// transposed B with every lane strided by ldb, and its transposed-A fetch
++// reads each row of A as one 64-byte piece. Measured on an RX 590 against
++// gfx803_sgemm_tile_p_fast / gfx803_sgemm_tile_p, both kernels' outputs
++// bit-identical:
++//   - op(B) = T: B is staged like A in the NN kernel, four N-contiguous
++//     values per load. Weight gradients of SD1.5's linears go from 2.5-3.2 to
++//     3.8-5.2 TFLOPS (640x5120x2048: 3.0 -> 5.2).
++//   - op(A) = T with an A larger than the 2 MiB L2 (feed-forward and other
++//     wide linears): a 32-deep K slice, so each row of A is read in 128-byte
++//     pieces, and the tiles go out in groups of GW column tiles that walk the
++//     row tiles together (blockIdx.x is a linear tile index). Row tiles alone
++//     re-read all of A from DRAM for every column tile; a group reads it once
++//     per GW column tiles. 2560x8192x320: 3.2 -> 4.4; 5120x2048x640:
++//     2.8 -> 4.4. With K >= 2048 a K-contiguous B is faster as single floats
++//     (640x2048x2560: 2.2 -> 3.6; 1280x512x5120: 2.0 -> 3.2).
++// Every output still accumulates its products one at a time in increasing k,
++// so the result is bit-identical to the other tiles. See gfx803_sgemm_g_launch
++// for the shapes that keep the older kernels.
++template <int P, int KT, bool TransA, bool TransB, bool ScalarB, typename E, bool D = false>
++__device__ __forceinline__ void gfx803_sgemm_tile_g(int GW, int M, int N, int K, float alpha,
++                                                    const E* __restrict__ A, int lda,
++                                                    const E* __restrict__ B, int ldb,
++                                                    float beta, gfx803_out<E>* __restrict__ C, int ldc) {
++    constexpr int T = 16 * P;
++    typedef typename gfx803_vec<P>::type vec;
++    __shared__ float As[KT][T + 4];
++    __shared__ float Bs[KT][T + 4];
++    const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 16 + tx;
++
++    const int gx = (M + T - 1) / T, gy = (N + T - 1) / T;
++    const int per = GW * gx, grp = blockIdx.x / per, first = grp * GW;
++    const int gw = gy - first < GW ? gy - first : GW, loc = blockIdx.x - grp * per;
++    const int row0 = (loc / gw) * T, col0 = (first + loc % gw) * T;
++
++    std::conditional_t<D, gfx803_stage_d<T, KT, TransA, false, E>, gfx803_stage<T, KT, TransA, false, E>> sa;
++    std::conditional_t<D, gfx803_stage_d<T, KT, !TransB, ScalarB, E>, gfx803_stage<T, KT, !TransB, ScalarB, E>> sb;
++
++    float acc[P][P];
++    #pragma unroll
++    for (int i = 0; i < P; i++)
++        #pragma unroll
++        for (int j = 0; j < P; j++) acc[i][j] = 0.0f;
++
++    const int n_tiles = (K + KT - 1) / KT;
++    sa.fetch(A, lda, M, K, row0, 0, tid);
++    sb.fetch(B, ldb, N, K, col0, 0, tid);
++    for (int t = 0; t < n_tiles; t++) {
++        sa.store(As, tid);
++        sb.store(Bs, tid);
++        __syncthreads();
++        if (t + 1 < n_tiles) {
++            sa.fetch(A, lda, M, K, row0, (t + 1) * KT, tid);
++            sb.fetch(B, ldb, N, K, col0, (t + 1) * KT, tid);
++        }
++
++        float av[2][P], bv[2][P];
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[0][tx * P]), av[0]);
++        gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[0][ty * P]), bv[0]);
++        #pragma unroll
++        for (int k = 0; k < KT; k++) {
++            int cur = k & 1, nxt = (k + 1) & 1;
++            if (k + 1 < KT) {
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&As[k + 1][tx * P]), av[nxt]);
++                gfx803_vec<P>::unpack(*reinterpret_cast<const vec*>(&Bs[k + 1][ty * P]), bv[nxt]);
++            }
++            #pragma unroll
++            for (int i = 0; i < P; i++)
++                #pragma unroll
++                for (int j = 0; j < P; j++) acc[i][j] += av[cur][i] * bv[cur][j];
++        }
++        __syncthreads();
++    }
++
++    #pragma unroll
++    for (int j = 0; j < P; j++) {
++        int col = col0 + ty * P + j;
++        #pragma unroll
++        for (int i = 0; i < P; i++) {
++            int row = row0 + tx * P + i;
++            if (row < M && col < N) {
++                size_t idx = (size_t)col * ldc + row;
++                C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++            }
++        }
++    }
++}
++
++template <int P, int KT, bool TransA, bool TransB, bool ScalarB, typename E, bool D = false>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_g_kernel(int GW, int M, int N, int K, float alpha,
++                      const E* __restrict__ A, int lda, int64_t strideA,
++                      const E* __restrict__ B, int ldb, int64_t strideB,
++                      float beta, gfx803_out<E>* __restrict__ C, int ldc, int64_t strideC) {
++    const int64_t b = (int64_t)blockIdx.z;
++    gfx803_sgemm_tile_g<P, KT, TransA, TransB, ScalarB, E, D>(GW, M, N, K, alpha, A + b * strideA, lda,
++                                                              B + b * strideB, ldb, beta, C + b * strideC, ldc);
++}
++
++// Launches gfx803_sgemm_tile_g where it measured faster; returns false to
++// leave the call to the other kernels. A leading dimension that is a multiple
++// of 8 KiB puts every row of a K-contiguous operand in the same DRAM channel,
++// and no tile order spreads that out, since one tile already reads 64 such
++// rows at once. gfx803_sgemm_tile_g loses more there than the older kernels:
++// 2048^3 with A transposed ran at 2.9 TFLOPS against 3.4 on
++// gfx803_sgemm_tile_p_fast, with B transposed at 1.4 against 3.2, and
++// 4096 x 512 x 4096 TN with only B at such a stride at 2.5 against 4.5. Those
++// shapes keep the older kernels; padding the leading dimension (2048 -> 2064)
++// takes them to the speed of the rest. Transposed-A GEMMs with A within L2,
++// and K <= 64 where a 32-deep slice is mostly padding, measured the same or
++// slower here than on gfx803_sgemm_tile_p_fast.
++//
++// Which staging of B and which tile order win for op(A) = T depends on how
++// B's rows are aligned. With rows at multiples of 256 bytes, as nn.Linear's
++// widths give, single-float B for K >= 2048 and grouped tiles measured best
++// (640x2048x2560: 2.5 -> 3.6 TFLOPS against float4 B in row-tile order).
++// Rows padded off that alignment, as llama.cpp's prompt GEMMs on gfx803 are
++// (K + 16 floats), measured best with float4 B in row-tile order
++// (8192x2048x2048: 2.1 -> 3.9; 4096x512x14336: 3.7 -> 3.9).
++// The thresholds are in bytes, so for fp16 operands they fall at twice the
++// element counts (an ld of 4096 halves camps; rows align at 128 halves); they
++// were measured with fp32 operands. Single-float B is fp32-only: at fp16 each
++// lane loads 2 bytes, and float4 B with grouped tiles measured faster at every
++// fp16 shape where the choice applies (1280x512x5120: 2.1 -> 3.5 TFLOPS;
++// 640x2048x2560: 2.8 -> 4.3, SD1.5's feed-forward output projections).
++template <typename E>
++inline bool gfx803_sgemm_g_applies(int tile, int M, int K, int lda, bool transA, int ldb, bool transB) {
++    auto camps = [](int ld) { return ((size_t)ld * sizeof(E)) % 8192 == 0; };
++    const bool a_big = (size_t)M * K * sizeof(E) > (2u << 20);
++    if (transB ? (camps(lda) && camps(ldb)) : (!transA || K <= 64 || !a_big || camps(lda) || camps(ldb)))
++        return false;
++    return !(tile == 16 || (tile == 32 && !transB));
++}
++
++template <typename E, bool D = false>
++inline bool gfx803_sgemm_g_launch(int tile, dim3 grid, hipStream_t stream, int M, int N, int K, float alpha,
++                                  const E* A, int lda, int64_t strideA, bool transA,
++                                  const E* B, int ldb, int64_t strideB, bool transB,
++                                  float beta, gfx803_out<E>* C, int ldc, int64_t strideC) {
++    if (!gfx803_sgemm_g_applies<E>(tile, M, K, lda, transA, ldb, transB)) return false;
++    const bool a_big = (size_t)M * K * sizeof(E) > (2u << 20);
++    const dim3 g1(grid.x * grid.y, 1, grid.z), block(GFX803_SGEMM_TILE, GFX803_SGEMM_TILE);
++    const bool b_rows_aligned = transB || ((size_t)ldb * sizeof(E)) % 256 == 0;
++    const int gw = transA && a_big && b_rows_aligned ? 8 : 1;
++#define GFX803_G(P, TA, TB, SB) \
++    hipLaunchKernelGGL((gfx803_sgemm_g_kernel<P, 32, TA, TB, SB, E, D>), g1, block, 0, stream, gw, M, N, K, alpha, \
++                       A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC)
++    if (tile == 32) {
++        if (transA) GFX803_G(2, true, true, false); else GFX803_G(2, false, true, false);
++    } else if (transB) {
++        if (transA) GFX803_G(4, true, true, false); else GFX803_G(4, false, true, false);
++    } else if (K >= 2048 && b_rows_aligned && sizeof(E) == sizeof(float)) {
++        GFX803_G(4, true, false, true);
++    } else {
++        GFX803_G(4, true, false, false);
++    }
++#undef GFX803_G
++    return true;
++}
++
++static inline long gfx803_sgemm_env_long(const char* name, long fallback) {
++    const char* v = getenv(name);
++    return v ? atol(v) : fallback;
++}
++
++// GEMMs with few columns of C and op(A) = T: a weight matrix times the
++// one or two activation vectors of a token-by-token decode step (nn.Linear at
++// batch 1-8, C = W^T-stored weight times x). The tiles above leave most of a
++// 16-, 32- or 64-wide tile idle there, and rocBLAS's fp16 kernel for this
++// layout uses a 128x32 tile: a 1024x2x1024 fp16 GEMM took 249 us where
++// reading the weight takes about 10. Here each wavefront owns R rows of C (R
++// rows of op(A), contiguous in K) or a share of their K, its lanes stride K
++// with 16-byte loads, all columns' sums stay in registers, and a butterfly
++// reduction ends the row, as a GEMV does. The R rows of a wavefront share
++// each load of B. The few-column GEMMs of the token model in Chatterbox TTS
++// (a 0.5B Llama run at batch 2) take 7 ms per token in fp16 here, 75.6 ms on
++// rocBLAS; 10 ms in fp32, 43 ms on the tiles.
++//
++// Products are summed in a different order than in the tiles, so results
++// differ from theirs in the last bits; the choice depends only on the shape,
++// so a given call is deterministic.
++template <typename T> struct gfx803_vec16;
++template <> struct gfx803_vec16<float> {
++    typedef float type __attribute__((ext_vector_type(4)));
++    static constexpr int n = 4;
++};
++template <> struct gfx803_vec16<_Float16> {
++    typedef _Float16 type __attribute__((ext_vector_type(8)));
++    static constexpr int n = 8;
++};
++template <> struct gfx803_vec16<__bf16> {
++    typedef __bf16 type __attribute__((ext_vector_type(8)));
++    static constexpr int n = 8;
++};
++
++#define GFX803_SMALL_N_MAX 8
++
++// Vec: A's rows and B's columns (op(B) = N) start 16-byte aligned, so K is
++// read in 16-byte vectors up to the last whole vector. Without it, and for
++// op(B) = T, every element is a scalar load, still contiguous across lanes
++// for A.
++template <int NC, int R, bool Vec, bool TransB, typename T>
++__global__ void __launch_bounds__(256)
++gfx803_sgemm_small_n_kernel(int M, int K, int S, float alpha,
++                            const T* __restrict__ A, int lda, int64_t strideA,
++                            const T* __restrict__ B, int ldb, int64_t strideB,
++                            float beta, gfx803_out<T>* __restrict__ C, int ldc, int64_t strideC) {
++    __shared__ float part[4][R * NC];
++    const int lane = threadIdx.x & 63;
++    const int wave = threadIdx.x >> 6;
++    const int kpart = wave % S;
++    const int m0 = (blockIdx.x * (4 / S) + wave / S) * R;
++    const bool live = m0 < M;
++    A += blockIdx.z * strideA;
++    B += blockIdx.z * strideB;
++    C += blockIdx.z * strideC;
++    const T* Ar[R];
++    #pragma unroll
++    for (int r = 0; r < R; r++) Ar[r] = A + (size_t)(m0 + r < M ? m0 + r : (live ? m0 : 0)) * lda;
++
++    float acc[R][NC];
++    #pragma unroll
++    for (int r = 0; r < R; r++)
++        #pragma unroll
++        for (int j = 0; j < NC; j++) acc[r][j] = 0.0f;
++
++    int k_tail = 0;
++    if constexpr (Vec && !TransB) {
++        using V = typename gfx803_vec16<T>::type;
++        constexpr int W = gfx803_vec16<T>::n;
++        k_tail = K / W * W;
++        for (int k = (kpart * 64 + lane) * W; live && k < k_tail; k += 64 * W * S) {
++            V a[R];
++            #pragma unroll
++            for (int r = 0; r < R; r++) a[r] = *(const V*)(Ar[r] + k);
++            #pragma unroll
++            for (int j = 0; j < NC; j++) {
++                V b = *(const V*)(B + (size_t)j * ldb + k);
++                #pragma unroll
++                for (int e = 0; e < W; e++) {
++                    const float be = (float)b[e];
++                    #pragma unroll
++                    for (int r = 0; r < R; r++) acc[r][j] += (float)a[r][e] * be;
++                }
++            }
++        }
++    }
++    for (int k = k_tail + kpart * 64 + lane; live && k < K; k += 64 * S) {
++        float a[R];
++        #pragma unroll
++        for (int r = 0; r < R; r++) a[r] = (float)Ar[r][k];
++        #pragma unroll
++        for (int j = 0; j < NC; j++) {
++            const float b = (float)(TransB ? B[(size_t)k * ldb + j] : B[(size_t)j * ldb + k]);
++            #pragma unroll
++            for (int r = 0; r < R; r++) acc[r][j] += a[r] * b;
++        }
++    }
++
++    #pragma unroll
++    for (int off = 32; off > 0; off >>= 1)
++        #pragma unroll
++        for (int r = 0; r < R; r++)
++            #pragma unroll
++            for (int j = 0; j < NC; j++) acc[r][j] += __shfl_xor(acc[r][j], off, 64);
++
++    // Every lane now holds every sum of its wavefront; lane r*NC + j takes
++    // C(m0 + r, j). Selecting with compares keeps acc in registers (a dynamic
++    // index would put it in scratch memory).
++    float v = 0.0f;
++    #pragma unroll
++    for (int r = 0; r < R; r++)
++        #pragma unroll
++        for (int j = 0; j < NC; j++)
++            if (lane == r * NC + j) v = acc[r][j];
++    if (S > 1) {
++        if (lane < R * NC) part[wave][lane] = v;
++        __syncthreads();
++        if (kpart != 0) return;
++        for (int p = 1; p < S; p++)
++            if (lane < R * NC) v += part[wave + p][lane];
++    }
++    const int r = lane / NC, j = lane % NC;
++    if (live && lane < R * NC && m0 + r < M) {
++        size_t idx = (size_t)j * ldc + m0 + r;
++        C[idx] = static_cast<gfx803_out<T>>(alpha * v + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++    }
++}
++
++// Two rows per wavefront halve the reads of B. A row of K is split over S
++// wavefronts of the workgroup (summed through LDS) once each still gets two
++// 16-byte loads per lane: a 1024x4096 weight otherwise leaves 3-4 wavefronts
++// per SIMD, too few to hide memory latency (fp32 4096->1024 at batch 2:
++// 270 -> 82 us with S = 4).
++template <int NC, typename T>
++inline void gfx803_small_n_launch(bool vec, bool transB, unsigned batch, hipStream_t stream,
++                                  int M, int K, float alpha, const T* A, int lda, int64_t strideA,
++                                  const T* B, int ldb, int64_t strideB, float beta, gfx803_out<T>* C, int ldc,
++                                  int64_t strideC) {
++    constexpr int R = 2;
++    constexpr int W = gfx803_vec16<T>::n;
++    const int S = K >= 4 * 64 * W * 2 ? 4 : K >= 2 * 64 * W * 2 ? 2 : 1;
++    const int rows = 4 / S * R;
++    dim3 grid((unsigned)((M + rows - 1) / rows), 1, batch);
++    if (transB)
++        hipLaunchKernelGGL((gfx803_sgemm_small_n_kernel<NC, R, false, true, T>), grid, dim3(256), 0, stream,
++                           M, K, S, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC);
++    else if (vec)
++        hipLaunchKernelGGL((gfx803_sgemm_small_n_kernel<NC, R, true, false, T>), grid, dim3(256), 0, stream,
++                           M, K, S, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC);
++    else
++        hipLaunchKernelGGL((gfx803_sgemm_small_n_kernel<NC, R, false, false, T>), grid, dim3(256), 0, stream,
++                           M, K, S, alpha, A, lda, strideA, B, ldb, strideB, beta, C, ldc, strideC);
++}
++
++// GFX803_SGEMM_SMALL_N sets the largest N this path takes (default 8, 0 = off),
++// for benchmarking against the tiles.
++inline bool gfx803_small_n_applies(int N, bool transA) {
++    static const long max_n = gfx803_sgemm_env_long("GFX803_SGEMM_SMALL_N", GFX803_SMALL_N_MAX);
++    return transA && N >= 1 && N <= max_n && N <= GFX803_SMALL_N_MAX;
++}
++
++template <typename T>
++inline void gfx803_small_n_dispatch(int N, unsigned batch, hipStream_t stream, int M, int K, float alpha,
++                                    const T* A, int lda, int64_t strideA, bool transB,
++                                    const T* B, int ldb, int64_t strideB, float beta,
++                                    gfx803_out<T>* C, int ldc, int64_t strideC) {
++    constexpr int W = gfx803_vec16<T>::n;
++    auto aligned = [](const void* p) { return ((uintptr_t)p & 15) == 0; };
++    const bool vec = aligned(A) && aligned(B) && lda % W == 0 && ldb % W == 0 &&
++                     (batch == 1 || (strideA % W == 0 && strideB % W == 0));
++#define GFX803_SN(n) case n: gfx803_small_n_launch<n, T>(vec, transB, batch, stream, M, K, alpha, A, lda, \
++        strideA, B, ldb, strideB, beta, C, ldc, strideC); break;
++    switch (N) {
++        GFX803_SN(1) GFX803_SN(2) GFX803_SN(3) GFX803_SN(4)
++        GFX803_SN(5) GFX803_SN(6) GFX803_SN(7) GFX803_SN(8)
++    }
++#undef GFX803_SN
++}
++
++// Returns the C tile edge to use: 64, 32 or 16. All three give bit-identical
++// results, so this choice is only about speed, and the rule comes from timing
++// the shapes SD1.5 LoRA training issues on an RX 590:
++//   - A larger tile needs about 1.5 tiles per CU; below that the smaller
++//     tile's 4x more workgroups win (m=128 n=1280 k=11520, 40 64x64 tiles:
++//     2.61 ms on 64x64, 2.43 ms on 32x32; m=192, 60 tiles: 2.70 vs 3.28 ms).
++//   - With K <= 32 the 64x64 tile loses at any size, since the per-tile
++//     fetch and the zero-padded K slice are not paid back (LoRA's k=8
++//     m=4096 n=1280: 181 vs 128 us). From K = 40 it wins again (attention
++//     scores 8x4096x40x4096: 6.6 vs 7.9 ms).
++//   - An M or N of 16 or less leaves most of a 64-wide tile idle (m=8
++//     n=4096 k=320: 80 us on 64x64, 59 us on 32x32); 40 still fills enough
++//     of it to win (attention context, m=40: 8.7 vs 9.2 ms).
++//   - With fp16 operands an M of 32 already loses on the 64x64 tile: the
++//     Winograd solver's GEMMs at SD1.5's smallest latent (16 x 32x1280x1280:
++//     0.86 vs 0.63 ms; k=2560: 2.33 vs 1.46 ms). With fp32 operands, and at
++//     M = 48 in either type, the 64x64 tile stays faster.
++// GFX803_SGEMM_MIN_TILES64 and GFX803_SGEMM_MIN_TILES32 override the tile-
++// count thresholds for benchmarking (0 = always, -1 = never use that tile).
++inline int gfx803_sgemm_pick_tile(int M, int N, int K, int batch, bool half = false) {
++    static const long cus = [] {
++        int dev = 0, n = 0;
++        if (hipGetDevice(&dev) != hipSuccess ||
++            hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
++            n <= 0)
++            n = 36;
++        return (long)n;
++    }();
++    static const long min64 = gfx803_sgemm_env_long("GFX803_SGEMM_MIN_TILES64", 3 * cus / 2);
++    static const long min32 = gfx803_sgemm_env_long("GFX803_SGEMM_MIN_TILES32", 3 * cus / 2);
++    static const bool min64_forced = getenv("GFX803_SGEMM_MIN_TILES64") != nullptr;
++    auto tiles = [&](int t) {
++        return (long)((M + t - 1) / t) * ((N + t - 1) / t) * batch;
++    };
++    const int min_m64 = half ? 32 : 16;
++    if (min64 >= 0 && ((K > 32 && M > min_m64 && N > 16) || min64_forced) && tiles(64) >= min64) return 64;
++    if (min32 >= 0 && tiles(32) >= min32) return 32;
++    return GFX803_SGEMM_TILE;
++}
++
++// One wavefront per tile: gfx803_w_kernel computes a 64 x (8*PN) tile of C
++// with 64 threads, each owning an 8 x PN block (PN = 8 or 4), and takes over
++// the calls gfx803_w_applies picks from the 16x16-thread 64x64 tiles.
++//
++// Why a different tile instead of tuning the 4x4-per-thread ones:
++//   - LDS bandwidth. A 4x4 block reads two float4 from LDS per 16
++//     multiply-adds. A wave64 ds_read_b128 returns 1 KiB and the LDS returns
++//     at most 128 bytes per clock to the whole CU, so at the full multiply-add
++//     rate of four SIMDs the 4x4 tiles need all of it, and every LDS store or
++//     conflict comes straight off the multiply-add rate. An 8x8 block reads
++//     four float4 per 64 multiply-adds (half the LDS bandwidth), 8x4 three
++//     per 32 (three quarters).
++//   - Barriers. gfx8 cannot back off a barrier, so the compiler drains every
++//     outstanding load (s_waitcnt vmcnt(0) lgkmcnt(0)) before each s_barrier,
++//     and the 16x16-thread tiles hit two of those per K slice. A workgroup of
++//     one wavefront needs none: LDS executes one wavefront's instructions in
++//     issue order, so a store issued after the reads of a buffer cannot
++//     overtake them, and reads issued after the store see it. gfx803_w_order
++//     only keeps the compiler from moving LDS accesses across that point; it
++//     emits no instruction.
++//   - Latency hiding inside the wavefront. LDS holds two 8-deep K pieces; the
++//     operands of the piece two ahead are loaded into registers in their
++//     storage type (fp16 stays fp16) while the current piece is multiplied,
++//     and widened only at the LDS store that follows that piece, so each
++//     global load has a whole piece (512 multiply-adds per lane) to arrive.
++//     The next K step's LDS reads are issued before the current step's 64 (or
++//     32) multiply-adds, which cover the LDS latency.
++// A tile on one wavefront lives on one SIMD, so a GEMM with few tiles
++// balances worse over the 4 * CUs SIMDs than the 16x16-thread tiles, whose
++// tile spreads over a CU's four SIMDs; gfx803_w_pick_pn takes the 64x32 tile
++// when that halves the imbalance.
++//
++// Every output still accumulates its K products one at a time in increasing
++// k in fp32 (v_mac_f32: product and sum each rounded, as in the other tiles),
++// then alpha * acc + beta * C rounded once. The K tail is padded with zero
++// products to a multiple of 8; the older tiles pad to 16 or 32, and a padded
++// +0 turns an accumulated -0 into +0, so pz adds one +0 where the tile this
++// replaces would have padded and this one does not. Results are then
++// bit-identical to the older tiles.
++#define GFX803_W_KH 8
++
++__device__ __forceinline__ void gfx803_w_order() {
++    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
++    __builtin_amdgcn_wave_barrier();
++    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
++}
++
++__device__ const float gfx803_w_zero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++
++// One operand's 8 x R piece (R = 64 rows of op(A), or 8*PN columns of
++// op(B)), fetched by the 64 lanes in 16-byte (or 8-byte) vectors along the
++// operand's contiguous index and stored to LDS as Xs[k][r]. KC: K is the
++// contiguous index.
++template <typename E, bool KC, int R>
++struct gfx803_w_op {
++    static constexpr int KH = GFX803_W_KH;
++    static constexpr int PER = R * KH / 64;
++    static constexpr int VW = PER < 16 / (int)sizeof(E) ? PER : 16 / (int)sizeof(E);
++    static constexpr int NV = PER / VW;
++    // Lane l's vector i sits at (r0 + DR*i, k0 + DK*i): the deltas are the
++    // same for every lane, so the other vectors' LDS stores are immediate
++    // offsets and their global addresses one uniform offset each. Registers
++    // per vector push the fp32 8x8 tile past 128 VGPRs, and the spill reload
++    // that follows waits (vmcnt counts in order) for the operand loads just
++    // issued.
++    static constexpr int KV = KC ? KH / VW : 1, RV = KC ? 1 : R / VW;
++    static constexpr int DR = KC ? 64 / KV : 0, DK = KC ? 0 : 64 / RV;
++    static_assert(PER % VW == 0 && (KC || VW % 4 == 0) && 64 % KV == 0 && 64 % RV == 0,
++                  "piece must split into whole vectors");
++    typedef E vec __attribute__((ext_vector_type(VW)));
++    struct raw { vec v[NV]; };
++    int r0, k0;
++    const E* p;
++    size_t off;
++    size_t step;
++
++    __device__ __forceinline__ explicit gfx803_w_op(int lane) {
++        if constexpr (KC) { r0 = lane / KV; k0 = lane % KV * VW; }
++        else { r0 = lane % RV * VW; k0 = lane / RV; }
++    }
++
++    __device__ __forceinline__ void init(const E* X, int ld, int row0) {
++        p = KC ? X + (size_t)(row0 + r0) * ld + k0 : X + (size_t)k0 * ld + (row0 + r0);
++        off = KC ? (size_t)DR * ld : (size_t)DK * ld;
++        step = KC ? (size_t)KH : (size_t)KH * ld;
++    }
++
++    // The tile and the piece lie inside the matrix: plain vector loads. The
++    // vectors need no alignment (see gfx803_ld).
++    __device__ __forceinline__ raw load() {
++        raw o;
++        #pragma unroll
++        for (int i = 0; i < NV; i++) o.v[i] = *reinterpret_cast<const vec*>(p + i * off);
++        p += step;
++        return o;
++    }
++
++    __device__ __forceinline__ void store(float (*Xs)[R], const raw& o) const {
++        #pragma unroll
++        for (int i = 0; i < NV; i++) {
++            if constexpr (KC) {
++                #pragma unroll
++                for (int e = 0; e < VW; e++) Xs[k0 + e][r0 + DR * i] = static_cast<float>(o.v[i][e]);
++            } else {
++                #pragma unroll
++                for (int q = 0; q < VW / 4; q++)
++                    *reinterpret_cast<float4*>(&Xs[k0 + DK * i][r0 + 4 * q]) =
++                        make_float4(static_cast<float>(o.v[i][4 * q + 0]), static_cast<float>(o.v[i][4 * q + 1]),
++                                    static_cast<float>(o.v[i][4 * q + 2]), static_cast<float>(o.v[i][4 * q + 3]));
++            }
++        }
++    }
++
++    // Edge tiles and the K tail, one element at a time. An element outside
++    // the matrix is read from gfx803_w_zero rather than selected to zero
++    // after the load: the compiler turns a select whose operand is a load
++    // into a per-lane branch around the load and waits for the load inside
++    // it, which serializes the fetch. The values stay unpacked so nothing
++    // touches them before the LDS store.
++    struct graw { E v[NV * VW]; };
++    __device__ __forceinline__ graw load_guarded(const E* X, int ld, int rows, int K, int row0, int kb) const {
++        graw o;
++        const E* zero = reinterpret_cast<const E*>(gfx803_w_zero);
++        #pragma unroll
++        for (int i = 0; i < NV; i++)
++            #pragma unroll
++            for (int e = 0; e < VW; e++) {
++                const int rr = row0 + r0 + DR * i + (KC ? 0 : e), kk = kb + k0 + DK * i + (KC ? e : 0);
++                const bool ok = rr < rows && kk < K;
++                const size_t idx = ok ? (KC ? (size_t)rr * ld + kk : (size_t)kk * ld + rr) : 0;
++                o.v[i * VW + e] = *(ok ? X + idx : zero);
++            }
++        return o;
++    }
++
++    __device__ __forceinline__ void store(float (*Xs)[R], const graw& o) const {
++        #pragma unroll
++        for (int i = 0; i < NV; i++) {
++            if constexpr (KC) {
++                #pragma unroll
++                for (int e = 0; e < VW; e++) Xs[k0 + e][r0 + DR * i] = static_cast<float>(o.v[i * VW + e]);
++            } else {
++                #pragma unroll
++                for (int q = 0; q < VW / 4; q++)
++                    *reinterpret_cast<float4*>(&Xs[k0 + DK * i][r0 + 4 * q]) =
++                        make_float4(static_cast<float>(o.v[i * VW + 4 * q + 0]),
++                                    static_cast<float>(o.v[i * VW + 4 * q + 1]),
++                                    static_cast<float>(o.v[i * VW + 4 * q + 2]),
++                                    static_cast<float>(o.v[i * VW + 4 * q + 3]));
++            }
++        }
++    }
++};
++
++// Lane (tx, ty) = (lane & 7, lane >> 3) owns rows tx*4 + {0..3} and
++// 32 + tx*4 + {0..3}, and columns ty*4 + {0..3} (and 32 + ty*4 + {0..3} for
++// PN = 8): every float4 LDS read covers 128 contiguous bytes across the 8
++// distinct addresses of a wavefront, one pass over the 32 banks.
++// G: guarded loads and stores (edge tile or K not a multiple of 8).
++// P2 (unguarded tiles, K % 16 == 0): each K-contiguous operand is fetched two
++// pieces at a time, the two loads back to back. One 8-deep piece of a
++// K-contiguous fp16 row is 16 bytes of a 64-byte line, and with eight
++// wavefronts per CU streaming 128 such rows each, the 16 KiB L1 drops the
++// line before the next piece reads it, so L2 delivers each line up to four
++// times; back-to-back loads use it twice per delivery. Costs four VGPRs per
++// such operand.
++template <typename E, bool TransA, bool TransB, int PN, bool G, bool P2 = false>
++__device__ __forceinline__ void gfx803_w_tile(int M, int N, int K, float alpha,
++                                              const E* __restrict__ A, int lda,
++                                              const E* __restrict__ B, int ldb,
++                                              float beta, gfx803_out<E>* __restrict__ C, int ldc,
++                                              int row0, int col0, int pz,
++                                              float (*As)[GFX803_W_KH][64],
++                                              float (*Bs)[GFX803_W_KH][8 * PN]) {
++    constexpr int TN = 8 * PN, KH = GFX803_W_KH;
++    typedef gfx803_w_op<E, TransA, 64> OA;
++    typedef gfx803_w_op<E, !TransB, TN> OB;
++    const int lane = threadIdx.x, tx = lane & 7, ty = lane >> 3;
++    OA oa(lane);
++    OB ob(lane);
++    if constexpr (!G) {
++        oa.init(A, lda, row0);
++        ob.init(B, ldb, col0);
++    }
++    auto load_a = [&](int h) {
++        if constexpr (G) return oa.load_guarded(A, lda, M, K, row0, KH * h);
++        else return oa.load();
++    };
++    auto load_b = [&](int h) {
++        if constexpr (G) return ob.load_guarded(B, ldb, N, K, col0, KH * h);
++        else return ob.load();
++    };
++
++    float acc[8][PN];
++    #pragma unroll
++    for (int i = 0; i < 8; i++)
++        #pragma unroll
++        for (int j = 0; j < PN; j++) acc[i][j] = 0.0f;
++
++    auto compute = [&](const float (*as)[64], const float (*bs)[TN]) {
++        float a[2][8], b[2][PN];
++        auto read = [&](int s, int k) {
++            const float4 x0 = *reinterpret_cast<const float4*>(&as[k][tx * 4]);
++            const float4 x1 = *reinterpret_cast<const float4*>(&as[k][32 + tx * 4]);
++            a[s][0] = x0.x; a[s][1] = x0.y; a[s][2] = x0.z; a[s][3] = x0.w;
++            a[s][4] = x1.x; a[s][5] = x1.y; a[s][6] = x1.z; a[s][7] = x1.w;
++            const float4 y0 = *reinterpret_cast<const float4*>(&bs[k][ty * 4]);
++            b[s][0] = y0.x; b[s][1] = y0.y; b[s][2] = y0.z; b[s][3] = y0.w;
++            if constexpr (PN == 8) {
++                const float4 y1 = *reinterpret_cast<const float4*>(&bs[k][32 + ty * 4]);
++                b[s][4] = y1.x; b[s][5] = y1.y; b[s][6] = y1.z; b[s][7] = y1.w;
++            }
++        };
++        read(0, 0);
++        #pragma unroll
++        for (int k = 0; k < KH; k++) {
++            if (k + 1 < KH) read((k + 1) & 1, k + 1);
++            #pragma unroll
++            for (int i = 0; i < 8; i++)
++                #pragma unroll
++                for (int j = 0; j < PN; j++) acc[i][j] += a[k & 1][i] * b[k & 1][j];
++            // Left free, the scheduler issues all eight steps' LDS reads first
++            // and groups the multiply-adds by accumulator, which keeps 128
++            // operand values live next to the 64 sums and spills.
++            __builtin_amdgcn_sched_barrier(0);
++        }
++    };
++
++    const int nh = (K + KH - 1) / KH;
++    {
++        auto ra0 = load_a(0);
++        auto rb0 = load_b(0);
++        decltype(ra0) ra1;
++        decltype(rb0) rb1;
++        if (nh > 1) {
++            ra1 = load_a(1);
++            rb1 = load_b(1);
++        }
++        oa.store(As[0], ra0);
++        ob.store(Bs[0], rb0);
++        if (nh > 1) {
++            oa.store(As[1], ra1);
++            ob.store(Bs[1], rb1);
++        }
++    }
++    if constexpr (P2 && !G) {
++        constexpr bool PA = TransA, PB = !TransB;
++        typename OA::raw a_lo, a_hi;
++        typename OB::raw b_lo, b_hi;
++        auto store_lo = [&](int buf) {
++            oa.store(As[buf], a_lo);
++            ob.store(Bs[buf], b_lo);
++        };
++        auto store_hi = [&](int buf) {
++            oa.store(As[buf], PA ? a_hi : a_lo);
++            ob.store(Bs[buf], PB ? b_hi : b_lo);
++        };
++        // Pieces 0 and 1 were stored above; nh is even.
++        if (nh > 2) {
++            a_lo = oa.load();
++            if constexpr (PA) a_hi = oa.load();
++            b_lo = ob.load();
++            if constexpr (PB) b_hi = ob.load();
++        }
++        int t = 0;
++        for (; t + 5 < nh; t += 2) {
++            gfx803_w_order();
++            compute(As[0], Bs[0]);
++            gfx803_w_order();
++            store_lo(0);
++            if constexpr (!PA) a_lo = oa.load();
++            if constexpr (!PB) b_lo = ob.load();
++            gfx803_w_order();
++            compute(As[1], Bs[1]);
++            gfx803_w_order();
++            store_hi(1);
++            a_lo = oa.load();
++            if constexpr (PA) a_hi = oa.load();
++            b_lo = ob.load();
++            if constexpr (PB) b_hi = ob.load();
++        }
++        if (t + 2 < nh) {
++            gfx803_w_order();
++            compute(As[0], Bs[0]);
++            gfx803_w_order();
++            store_lo(0);
++            if constexpr (!PA) a_lo = oa.load();
++            if constexpr (!PB) b_lo = ob.load();
++            gfx803_w_order();
++            compute(As[1], Bs[1]);
++            gfx803_w_order();
++            store_hi(1);
++            t += 2;
++        }
++        gfx803_w_order();
++        compute(As[0], Bs[0]);
++        gfx803_w_order();
++        compute(As[1], Bs[1]);
++    } else {
++        std::conditional_t<G, typename OA::graw, typename OA::raw> ra;
++        std::conditional_t<G, typename OB::graw, typename OB::raw> rb;
++        if (nh > 2) {
++            ra = load_a(2);
++            rb = load_b(2);
++        }
++        // The steady-state body is one basic block. With the LDS store and the
++        // next fetch under a branch, the compiler sinks the multiply-adds below
++        // that branch, which keeps all of a piece's LDS operands live at once
++        // and spills.
++        int t = 0;
++        for (; t + 3 < nh; t++) {
++            const int buf = t & 1;
++            gfx803_w_order();
++            compute(As[buf], Bs[buf]);
++            gfx803_w_order();
++            oa.store(As[buf], ra);
++            ob.store(Bs[buf], rb);
++            ra = load_a(t + 3);
++            rb = load_b(t + 3);
++        }
++        if (t + 2 < nh) {
++            gfx803_w_order();
++            compute(As[t & 1], Bs[t & 1]);
++            gfx803_w_order();
++            oa.store(As[t & 1], ra);
++            ob.store(Bs[t & 1], rb);
++            t++;
++        }
++        for (; t < nh; t++) {
++            gfx803_w_order();
++            compute(As[t & 1], Bs[t & 1]);
++        }
++    }
++
++    if (pz) {
++        #pragma unroll
++        for (int i = 0; i < 8; i++)
++            #pragma unroll
++            for (int j = 0; j < PN; j++) acc[i][j] += 0.0f;
++    }
++
++    #pragma unroll
++    for (int j = 0; j < PN; j++) {
++        const int col = col0 + (j < 4 ? ty * 4 + j : 32 + ty * 4 + j - 4);
++        #pragma unroll
++        for (int i = 0; i < 8; i++) {
++            const int row = row0 + (i < 4 ? tx * 4 + i : 32 + tx * 4 + i - 4);
++            if (!G || (row < M && col < N)) {
++                const size_t idx = (size_t)col * ldc + row;
++                C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++            }
++        }
++    }
++}
++
++// Edge = false: every tile of the launch is interior and K % 8 == 0, so no
++// tile runs the guarded code. P2 requires K % 16 == 0. Tile order as in
++// gfx803_sgemm_tile_g (GW column tiles walk the row tiles together).
++template <typename E, bool TransA, bool TransB, int PN, bool Edge, bool P2>
++__global__ void __launch_bounds__(64) __attribute__((amdgpu_waves_per_eu(2)))
++gfx803_w_kernel(int GW, int M, int N, int K, float alpha,
++                const E* __restrict__ A, int lda, int64_t strideA,
++                const E* __restrict__ B, int ldb, int64_t strideB,
++                float beta, gfx803_out<E>* __restrict__ C, int ldc, int64_t strideC, int pz) {
++    constexpr int TM = 64, TN = 8 * PN;
++    __shared__ float As[2][GFX803_W_KH][TM];
++    __shared__ float Bs[2][GFX803_W_KH][TN];
++    const int64_t b = (int64_t)blockIdx.z;
++    A += b * strideA;
++    B += b * strideB;
++    C += b * strideC;
++    const int gx = (M + TM - 1) / TM, gy = (N + TN - 1) / TN;
++    const int per = GW * gx, grp = blockIdx.x / per, first = grp * GW;
++    const int gw = gy - first < GW ? gy - first : GW, loc = blockIdx.x - grp * per;
++    const int row0 = (loc / gw) * TM, col0 = (first + loc % gw) * TN;
++    if (!Edge || (row0 + TM <= M && col0 + TN <= N && K % GFX803_W_KH == 0))
++        gfx803_w_tile<E, TransA, TransB, PN, false, P2>(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc,
++                                                        row0, col0, pz, As, Bs);
++    else
++        gfx803_w_tile<E, TransA, TransB, PN, true>(M, N, K, alpha, A, lda, B, ldb, beta, C, ldc,
++                                                   row0, col0, pz, As, Bs);
++}
++
++// Two wavefronts per tile: gfx803_w2_kernel computes a 64x128 tile of a TN
++// product (both operands contiguous in K), each wavefront a 64x64 half with
++// the 8x8-per-thread layout of gfx803_w_tile, the two sharing the A piece.
++//
++// Why: gfx803_w_kernel fetches 8-deep K pieces, 16 bytes of each 64-byte
++// line of a K-contiguous fp16 row, and L2 delivers every line up to four
++// times; fetching two pieces at a time (P2) takes it to 127 VGPRs, so a
++// wider fetch does not fit one wavefront. Here a slice is 16 deep (32 bytes
++// per row), and the 128 threads share its fetch: 12 VGPRs hold the next
++// slice while the current one is multiplied. One LDS buffer (12 KiB) leaves
++// room for four workgroups per CU, two wavefronts per SIMD. The barriers
++// drain the outstanding loads, which by then have had a whole slice (1024
++// multiply-adds per lane) to arrive. fp32 slices are 8 deep, the same 32
++// bytes per row: 16-deep fp32 slices hold 24 VGPRs of next-slice values,
++// spill 52 bytes per lane and ran 8192x2048x2048 at 2.1 TFLOPS.
++//
++// Each output accumulates its K products one at a time in increasing k, as in
++// the other tiles, and pz adds the +0 those would have padded, so results are
++// bit-identical.
++#define GFX803_W2_KH 16
++
++template <typename E, int BN = 128>
++__global__ void __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(BN == 128 ? 2 : 3)))
++gfx803_w2_kernel(int M, int N, int K, float alpha,
++                 const E* __restrict__ A, int lda, int64_t strideA,
++                 const E* __restrict__ B, int ldb, int64_t strideB,
++                 float beta, gfx803_out<E>* __restrict__ C, int ldc, int64_t strideC, int pz) {
++    constexpr int KH = sizeof(E) == 2 ? GFX803_W2_KH : GFX803_W2_KH / 2;
++    constexpr int VE = KH / 2;
++    constexpr int WN = BN / 2, PNW = WN / 8;
++    static_assert(BN == 64 || BN == 128, "two wavefronts split the tile's columns");
++    typedef E vec __attribute__((ext_vector_type(VE)));
++    __shared__ float As[KH][64];
++    __shared__ float Bs[KH][BN];
++    const int64_t bz = (int64_t)blockIdx.z;
++    A += bz * strideA;
++    B += bz * strideB;
++    C += bz * strideC;
++    const int gx = M / 64;
++    const int row0 = (blockIdx.x % gx) * 64, col0 = (blockIdx.x / gx) * BN;
++    const int t = threadIdx.x, r = t >> 1, kq = (t & 1) * VE;
++    const E* pa = A + (size_t)(row0 + r) * lda + kq;
++    const E* pb0 = B + (size_t)(col0 + r) * ldb + kq;
++    const E* pb1 = BN == 128 ? B + (size_t)(col0 + 64 + r) * ldb + kq : nullptr;
++    const int w = t >> 6, lane = t & 63, tx = lane & 7, ty = lane >> 3, cb = WN * w;
++
++    vec ra, rb0, rb1;
++    auto load = [&]() {
++        ra = *reinterpret_cast<const vec*>(pa);
++        rb0 = *reinterpret_cast<const vec*>(pb0);
++        if constexpr (BN == 128) {
++            rb1 = *reinterpret_cast<const vec*>(pb1);
++            pb1 += KH;
++        }
++        pa += KH;
++        pb0 += KH;
++    };
++    auto store = [&]() {
++        #pragma unroll
++        for (int e = 0; e < VE; e++) {
++            As[kq + e][r] = static_cast<float>(ra[e]);
++            Bs[kq + e][r] = static_cast<float>(rb0[e]);
++            if constexpr (BN == 128) Bs[kq + e][64 + r] = static_cast<float>(rb1[e]);
++        }
++    };
++
++    float acc[8][PNW];
++    #pragma unroll
++    for (int i = 0; i < 8; i++)
++        #pragma unroll
++        for (int j = 0; j < PNW; j++) acc[i][j] = 0.0f;
++
++    auto compute = [&]() {
++        float a[2][8], b[2][PNW];
++        auto read = [&](int s, int k) {
++            const float4 x0 = *reinterpret_cast<const float4*>(&As[k][tx * 4]);
++            const float4 x1 = *reinterpret_cast<const float4*>(&As[k][32 + tx * 4]);
++            const float4 y0 = *reinterpret_cast<const float4*>(&Bs[k][cb + ty * 4]);
++            a[s][0] = x0.x; a[s][1] = x0.y; a[s][2] = x0.z; a[s][3] = x0.w;
++            a[s][4] = x1.x; a[s][5] = x1.y; a[s][6] = x1.z; a[s][7] = x1.w;
++            b[s][0] = y0.x; b[s][1] = y0.y; b[s][2] = y0.z; b[s][3] = y0.w;
++            if constexpr (PNW == 8) {
++                const float4 y1 = *reinterpret_cast<const float4*>(&Bs[k][cb + 32 + ty * 4]);
++                b[s][4] = y1.x; b[s][5] = y1.y; b[s][6] = y1.z; b[s][7] = y1.w;
++            }
++        };
++        read(0, 0);
++        #pragma unroll
++        for (int k = 0; k < KH; k++) {
++            if (k + 1 < KH) read((k + 1) & 1, k + 1);
++            #pragma unroll
++            for (int i = 0; i < 8; i++)
++                #pragma unroll
++                for (int j = 0; j < PNW; j++) acc[i][j] += a[k & 1][i] * b[k & 1][j];
++            __builtin_amdgcn_sched_barrier(0);
++        }
++    };
++
++    const int ns = K / KH;
++    load();
++    store();
++    __syncthreads();
++    // One basic block per slice (see gfx803_w_tile): the last slice is
++    // computed after the loop instead of under a branch.
++    for (int s = 0; s + 1 < ns; s++) {
++        load();
++        compute();
++        __syncthreads();
++        store();
++        __syncthreads();
++    }
++    compute();
++
++    if (pz) {
++        #pragma unroll
++        for (int i = 0; i < 8; i++)
++            #pragma unroll
++            for (int j = 0; j < PNW; j++) acc[i][j] += 0.0f;
++    }
++
++    #pragma unroll
++    for (int j = 0; j < PNW; j++) {
++        const int col = col0 + cb + (j < 4 ? ty * 4 + j : 32 + ty * 4 + j - 4);
++        #pragma unroll
++        for (int i = 0; i < 8; i++) {
++            const int row = row0 + (i < 4 ? tx * 4 + i : 32 + tx * 4 + i - 4);
++            const size_t idx = (size_t)col * ldc + row;
++            C[idx] = static_cast<gfx803_out<E>>(alpha * acc[i][j] + (beta != 0.0f ? beta * static_cast<float>(C[idx]) : 0.0f));
++        }
++    }
++}
++
++inline long gfx803_sgemm_cus() {
++    static const long cus = [] {
++        int dev = 0, n = 0;
++        if (hipGetDevice(&dev) != hipSuccess ||
++            hipDeviceGetAttribute(&n, hipDeviceAttributeMultiprocessorCount, dev) != hipSuccess ||
++            n <= 0)
++            n = 36;
++        return (long)n;
++    }();
++    return cus;
++}
++
++// The calls gfx803_w2_kernel takes: TN with whole 64x128 tiles, K a
++// multiple of 16, and at least three rounds of tiles over the CUs' four
++// workgroup slots each. On an RX 590 it ran SDXL's large linears 18% faster
++// at the sustained clock (TN 10240x2048x1280: 12.4 -> 10.2 ms), fp32 TN
++// 8-23% faster than the 64x64 tile (llama.cpp's 4096x2048x2048 8.6 -> 7.6
++// ms), and calls with fewer tiles up to 64% slower: a 64x128 tile is twice
++// the work of the 64x64 tiles it replaces, so a call with few of them leaves
++// CUs idle in its last round. fp32 outputs whose columns lie a multiple of
++// 32 KiB apart stay on the 64x64 tile: a store instruction of this tile
++// covers 8 columns, all of them then in the same DRAM channel, and
++// 8192x2048x2048 took 19.0 ms against 17.6 (14.7 with the columns 16 floats
++// further apart). GFX803_SGEMM_W2 overrides the rule for timing: 0 = never,
++// 1 = every call whose shape it supports.
++//
++// Calls with whole 64-wide tiles but too few 64x128 tiles take the same
++// kernel at 64x64: twice the tiles, and at 8x4 outputs per thread three
++// wavefronts per SIMD, six workgroups per CU. It needs two full rounds of
++// those slots (12 * CUs tiles): SDXL's TN 1280x2048x1280 (640 tiles) ran
++// 1.34 -> 1.19 ms and SD 1.5's 320x8192x320 (640) 0.334 -> 0.317 ms, while
++// 640x2048x640 (320 tiles) and 1280x512x1280 (160) ran 1.5% and 2.3%
++// slower. Rows of A or B a multiple of 1 KiB apart keep the older tiles:
++// the tile fetches 32 bytes from each of 64 rows at once, rows that far apart
++// fall in one or two DRAM channels, and the call ran 4-68% slower than the
++// 64x64 tile there (SDXL's K = 5120, 10 KiB rows: 6.2 -> 10.2 ms), against
++// 4-23% faster at the same shapes with the rows 16 elements further apart.
++// fp32 calls that qualify for 64x64 and have whole 64x128 tiles take 64x128
++// anyway: an fp32 64x64 tile multiplies 8-deep slices, half the
++// multiply-adds per barrier, and fetches each row of A twice as often per
++// output, and it ran llama.cpp's prompt matmuls at 2.9-4.0 TFLOPS where
++// 64x128 ran them at 4.3-5.0 (4096x512x12288, the down projection of a
++// 512-token batch: 17.5 -> 10.3 ms) and SD's fp32 linears 3-8% slower. fp16
++// keeps 64x64 there: its slices are 16 deep, and it ran within 4% of 64x128.
++// Returns the tile width, 128 or 64, or 0 for the older tiles.
++// GFX803_SGEMM_W2_BN64_MIN overrides the tile count from which 64x64 is taken
++// (0 = never); GFX803_SGEMM_W2=2 takes 64x64 on every call it supports.
++inline int gfx803_w2_pick_bn(int M, int N, int K, int batch, bool transA, bool transB, int lda, int ldb, int ldc,
++                             size_t elem) {
++    static const long mode = gfx803_sgemm_env_long("GFX803_SGEMM_W2", -1);
++    static const long min64 = gfx803_sgemm_env_long("GFX803_SGEMM_W2_BN64_MIN", 12 * gfx803_sgemm_cus());
++    if (mode == 0 || !transA || transB || M % 64 != 0 || N % 64 != 0 || K % GFX803_W2_KH != 0)
++        return 0;
++    const bool wide = N % 128 == 0;
++    if (mode == 1) return wide ? 128 : 64;
++    if (mode == 2) return 64;
++    if (elem == 4 && (int64_t)ldc * 4 % 32768 == 0)
++        return 0;
++    if (wide && (long)(M / 64) * (N / 128) * batch >= 3 * 4 * gfx803_sgemm_cus())
++        return 128;
++    if ((int64_t)lda * (int64_t)elem % 1024 == 0 || (int64_t)ldb * (int64_t)elem % 1024 == 0)
++        return 0;
++    if (min64 <= 0 || (long)(M / 64) * (N / 64) * batch < min64)
++        return 0;
++    return elem == 4 && wide ? 128 : 64;
++}
++
++// Tile width for gfx803_w_kernel: 64x64 tiles unless 64x32 tiles fill the
++// 4 * CUs SIMDs in markedly fewer rounds. A tile runs on one SIMD, so the
++// GEMM takes ceil(tiles / SIMDs) tile times; a 64x32 tile takes about half a
++// 64x64 tile's time, divided by its lower efficiency (three LDS reads per 32
++// multiply-adds against four per 64). An fp32 launch with edge tiles takes the
++// 64x32 tile: the fp32 64x64 edge kernel needs more than 128 VGPRs and
++// reloads a spilled value inside its loop, and since vector memory counts
++// complete in order, waiting for that reload also waits for the operand loads
++// just issued. GFX803_SGEMM_WAVE_PN=4 or 8 forces one.
++inline int gfx803_w_pick_pn(int M, int N, int K, int batch, size_t elem) {
++    static const long forced = gfx803_sgemm_env_long("GFX803_SGEMM_WAVE_PN", 0);
++    if (forced == 4 || forced == 8) return (int)forced;
++    if (elem == 4 && (M % 64 != 0 || N % 64 != 0 || K % GFX803_W_KH != 0)) return 4;
++    const double simds = 4.0 * gfx803_sgemm_cus();
++    const double gx = (M + 63) / 64;
++    const double t8 = gx * ((N + 63) / 64) * batch, t4 = gx * ((N + 31) / 32) * batch;
++    const double eff4 = 0.85;
++    return __builtin_ceil(t4 / simds) * 0.5 / eff4 < __builtin_ceil(t8 / simds) ? 4 : 8;
++}
++
++// Which calls gfx803_w_kernel takes from the 16x16-thread tiles. Without
++// barriers or a second wavefront in its workgroup, nothing overlaps a tile's
++// global loads with its multiply-adds except other tiles on the same SIMD, so
++// it wins only where a call has many tiles per SIMD. On an RX 590, fp16
++// strided-batched NN (MIOpen's conv-as-GEMM) with batch >= 8 and M >= 512 ran
++// up to 28% faster (SDXL 8192x320x640 b16: 13.6 -> 9.8 ms), a few such shapes
++// up to 18% slower, and the SDXL and SD1.5 UNet call logs' GEMM time dropped
++// 2%. Smaller or less batched shapes lose. On single GEMMs it lost up
++// to 3.3x (TN 1280x2048x5120: 6.6 -> 21.5 ms): with one wavefront per tile
++// nothing hides the latency of its global loads, which alone hold TN
++// 1280x2048x1280 at 3.3 of the 5.6 TFLOPS it reaches without them; its LDS
++// reads cost nothing measurable. In fp32 batched NN it ran 0.5-2.8x the old time with no
++// pattern a rule could follow. GFX803_SGEMM_WAVE overrides the rule for timing: 0 = never, 1 =
++// every call given the 64x64 tile, 3 = also those given the 32x32 tile.
++inline bool gfx803_w_applies(int tile, int M, bool transA, bool transB, int batch, size_t elem) {
++    static const long mode = gfx803_sgemm_env_long("GFX803_SGEMM_WAVE", -1);
++    if (mode >= 0) return (mode == 1 && tile == 64) || (mode == 3 && tile >= 32);
++    return tile == 64 && elem == 2 && !transA && !transB && batch >= 8 && M >= 512;
++}
++
++// Runs a whole (strided-batched) GEMM on gfx803_w_kernel. kt_old is the K
++// slice depth of the tile the call would otherwise run on (16 or 32), for pz.
++// Returns false, launching nothing, when the grid would not fit.
++template <typename E>
++inline bool gfx803_w_gemm(int M, int N, int K, float alpha,
++                          const E* A, int lda, int64_t strideA, bool transA,
++                          const E* B, int ldb, int64_t strideB, bool transB,
++                          float beta, gfx803_out<E>* C, int ldc, int64_t strideC,
++                          int batch_count, int kt_old, hipStream_t stream, hipError_t* err) {
++    const int PN = gfx803_w_pick_pn(M, N, K, batch_count, sizeof(E)), TN = 8 * PN;
++    const long gx = (M + 63) / 64;
++    const long max_tiles = (0xffffffffL / 64) & ~0xffL;
++    if (gx > max_tiles) return false;
++    long gy_max = max_tiles / gx;
++    if (gy_max > (long)(0x7fffffff / TN)) gy_max = 0x7fffffff / TN;
++    const int max_cols = (int)(gy_max * TN);
++    const int pz = K % GFX803_W_KH == 0 && K % kt_old != 0;
++    const bool a_big = (size_t)M * K * sizeof(E) > (2u << 20);
++    const bool b_rows_aligned = transB || ((size_t)ldb * sizeof(E)) % 256 == 0;
++    static const long gw_env = gfx803_sgemm_env_long("GFX803_SGEMM_WAVE_GW", 0);
++    static const long kc2_env = gfx803_sgemm_env_long("GFX803_SGEMM_WAVE_KC2", 0);
++    const bool p2 = kc2_env != 0 && sizeof(E) == 2 && K % 16 == 0 && (transA || !transB);
++    const int GW = gw_env > 0 ? (int)gw_env : (transA && a_big && b_rows_aligned ? 8 : 1);
++    (void)hipGetLastError();
++    for (int c0 = 0; c0 < N; c0 += max_cols) {
++        const int cols = N - c0 < max_cols ? N - c0 : max_cols;
++        const E* Bc = B + (transB ? (int64_t)c0 : (int64_t)c0 * ldb);
++        gfx803_out<E>* Cc = C + (int64_t)c0 * ldc;
++        const unsigned tiles = (unsigned)(gx * ((cols + TN - 1) / TN));
++        const bool edge = M % 64 != 0 || cols % TN != 0 || K % GFX803_W_KH != 0;
++        for (int start = 0; start < batch_count; start += GFX803_SGEMM_MAX_GRID_YZ) {
++            int chunk = batch_count - start;
++            if (chunk > GFX803_SGEMM_MAX_GRID_YZ) chunk = GFX803_SGEMM_MAX_GRID_YZ;
++            const dim3 grid(tiles, 1, (unsigned)chunk);
++            const E* As = A + (int64_t)start * strideA;
++            const E* Bs = Bc + (int64_t)start * strideB;
++            gfx803_out<E>* Cs = Cc + (int64_t)start * strideC;
++#define GFX803_W(TA, TB, P, ED, P2) \
++    hipLaunchKernelGGL((gfx803_w_kernel<E, TA, TB, P, ED, P2>), grid, dim3(64), 0, stream, GW, M, cols, K, alpha, \
++                       As, lda, strideA, Bs, ldb, strideB, beta, Cs, ldc, strideC, pz)
++#define GFX803_W_2(TA, TB, P, ED) do { \
++        if (sizeof(E) == 2 && (TA || !TB) && p2) GFX803_W(TA, TB, P, ED, (sizeof(E) == 2 && (TA || !TB))); \
++        else GFX803_W(TA, TB, P, ED, false); \
++    } while (0)
++#define GFX803_W_E(TA, TB, P) do { if (edge) GFX803_W_2(TA, TB, P, true); else GFX803_W_2(TA, TB, P, false); } while (0)
++#define GFX803_W_P(TA, TB) do { if (PN == 8) GFX803_W_E(TA, TB, 8); else GFX803_W_E(TA, TB, 4); } while (0)
++            if (transA) {
++                if (transB) GFX803_W_P(true, true); else GFX803_W_P(true, false);
++            } else {
++                if (transB) GFX803_W_P(false, true); else GFX803_W_P(false, false);
++            }
++#undef GFX803_W_P
++#undef GFX803_W_E
++#undef GFX803_W_2
++#undef GFX803_W
++            *err = hipGetLastError();
++            if (*err != hipSuccess) return true;
++        }
++    }
++    *err = hipSuccess;
++    return true;
++}
++// C = beta * C, without reading A or B: what BLAS defines for alpha == 0 or
++// K == 0. Running the GEMM kernels instead would compute 0 * (A * B), which
++// turns an Inf or NaN anywhere in A or B into NaN in C. beta == 0 writes zeros
++// without reading C, as the GEMM kernels do.
++template <typename T>
++__global__ void gfx803_scale_c_kernel(int M, int N, int batch, float beta,
++                                      gfx803_out<T>* __restrict__ C, int ldc, int64_t strideC) {
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= M) return;
++    for (int b = blockIdx.z; b < batch; b += gridDim.z) {
++        for (int j = blockIdx.y; j < N; j += gridDim.y) {
++            gfx803_out<T>* c = C + (int64_t)b * strideC + (int64_t)j * ldc + i;
++            *c = static_cast<gfx803_out<T>>(beta != 0.0f ? beta * static_cast<float>(*c) : 0.0f);
++        }
++    }
++}
++
++template <typename T>
++inline hipError_t gfx803_scale_c(int M, int N, float beta, gfx803_out<T>* C, int ldc, int64_t strideC,
++                                 int batch_count, hipStream_t stream) {
++    if (beta == 1.0f) return hipSuccess;
++    (void)hipGetLastError();
++    const unsigned gy = (unsigned)(N < GFX803_SGEMM_MAX_GRID_YZ ? N : GFX803_SGEMM_MAX_GRID_YZ);
++    const unsigned gz = (unsigned)(batch_count < GFX803_SGEMM_MAX_GRID_YZ ? batch_count : GFX803_SGEMM_MAX_GRID_YZ);
++    hipLaunchKernelGGL(gfx803_scale_c_kernel<T>, dim3((unsigned)((M + 255) / 256), gy, gz), dim3(256), 0, stream,
++                       M, N, batch_count, beta, C, ldc, strideC);
++    return hipGetLastError();
++}
++
++// Batch is split into launches of at most GFX803_SGEMM_MAX_GRID_YZ matrices
++// (grid Z limit), each launch's base pointers advanced by chunk_start*stride,
++// and C's columns as described at gfx803_sgemm.
++// T is the storage type of A, B and C: float, or _Float16 for the fp16
++// route. Products and sums are fp32 either way and C is rounded once, when it
++// is stored, which is what rocBLAS does for fp16 with fp32 compute.
++template <typename T>
++inline hipError_t gfx803_gemm_strided_batched_impl(int M, int N, int K,
++                                              float alpha,
++                                              const T* A, int lda, int64_t strideA, bool transA,
++                                              const T* B, int ldb, int64_t strideB, bool transB,
++                                              float beta,
++                                              gfx803_out<T>* C, int ldc, int64_t strideC,
++                                              int batch_count,
++                                              hipStream_t stream = 0) {
++    if (alpha == 0.0f || K == 0) return gfx803_scale_c<T>(M, N, beta, C, ldc, strideC, batch_count, stream);
++    if (gfx803_small_n_applies(N, transA)) {
++        (void)hipGetLastError();
++        for (int start = 0; start < batch_count; start += GFX803_SGEMM_MAX_GRID_YZ) {
++            int chunk = batch_count - start;
++            if (chunk > GFX803_SGEMM_MAX_GRID_YZ) chunk = GFX803_SGEMM_MAX_GRID_YZ;
++            gfx803_small_n_dispatch<T>(N, (unsigned)chunk, stream, M, K, alpha,
++                                       A + (int64_t)start * strideA, lda, strideA, transB,
++                                       B + (int64_t)start * strideB, ldb, strideB, beta,
++                                       C + (int64_t)start * strideC, ldc, strideC);
++            hipError_t err = hipGetLastError();
++            if (err != hipSuccess) return err;
++        }
++        return hipSuccess;
++    }
++    const int tile = gfx803_sgemm_pick_tile(M, N, K, batch_count, sizeof(T) == 2);
++    {
++        const int w2_bn = gfx803_w2_pick_bn(M, N, K, batch_count, transA, transB, lda, ldb, ldc, sizeof(T));
++        if (w2_bn != 0 && (int64_t)(M / 64) * (N / w2_bn) <= 0x7fffffff) {
++            const int kt_old = gfx803_sgemm_g_applies<T>(tile, M, K, lda, transA, ldb, transB) ? 32 : GFX803_SGEMM_BIG_K;
++            (void)hipGetLastError();
++            for (int start = 0; start < batch_count; start += GFX803_SGEMM_MAX_GRID_YZ) {
++                int chunk = batch_count - start;
++                if (chunk > GFX803_SGEMM_MAX_GRID_YZ) chunk = GFX803_SGEMM_MAX_GRID_YZ;
++                const dim3 grid((unsigned)((M / 64) * (N / w2_bn)), 1, (unsigned)chunk);
++                const int pz = K % kt_old != 0 ? 1 : 0;
++                if (w2_bn == 128)
++                    hipLaunchKernelGGL((gfx803_w2_kernel<T, 128>), grid, dim3(128), 0, stream, M, N, K, alpha,
++                                       A + (int64_t)start * strideA, lda, strideA,
++                                       B + (int64_t)start * strideB, ldb, strideB, beta,
++                                       C + (int64_t)start * strideC, ldc, strideC, pz);
++                else
++                    hipLaunchKernelGGL((gfx803_w2_kernel<T, 64>), grid, dim3(128), 0, stream, M, N, K, alpha,
++                                       A + (int64_t)start * strideA, lda, strideA,
++                                       B + (int64_t)start * strideB, ldb, strideB, beta,
++                                       C + (int64_t)start * strideC, ldc, strideC, pz);
++                hipError_t err = hipGetLastError();
++                if (err != hipSuccess) return err;
++            }
++            return hipSuccess;
++        }
++    }
++    if (gfx803_w_applies(tile, M, transA, transB, batch_count, sizeof(T))) {
++        const int kt_old = gfx803_sgemm_g_applies<T>(tile, M, K, lda, transA, ldb, transB) ? 32 : GFX803_SGEMM_BIG_K;
++        hipError_t err;
++        if (gfx803_w_gemm<T>(M, N, K, alpha, A, lda, strideA, transA, B, ldb, strideB, transB, beta, C, ldc,
++                             strideC, batch_count, kt_old, stream, &err))
++            return err;
++    }
++    const unsigned grid_x = (unsigned)((M + tile - 1) / tile);
++    const int max_cols = GFX803_SGEMM_MAX_GRID_YZ * tile;
++
++    (void)hipGetLastError();
++    dim3 block(GFX803_SGEMM_TILE, GFX803_SGEMM_TILE);
++    for (int c0 = 0; c0 < N; c0 += max_cols) {
++        const int cols = N - c0 < max_cols ? N - c0 : max_cols;
++        const T* Bc = B + (transB ? (int64_t)c0 : (int64_t)c0 * ldb);
++        gfx803_out<T>* Cc = C + (int64_t)c0 * ldc;
++        const unsigned grid_y = (unsigned)((cols + tile - 1) / tile);
++        for (int start = 0; start < batch_count; start += GFX803_SGEMM_MAX_GRID_YZ) {
++            int chunk = batch_count - start;
++            if (chunk > GFX803_SGEMM_MAX_GRID_YZ) chunk = GFX803_SGEMM_MAX_GRID_YZ;
++            dim3 grid(grid_x, grid_y, (unsigned)chunk);
++            const T* As = A + (int64_t)start * strideA;
++            const T* Bs = Bc + (int64_t)start * strideB;
++            gfx803_out<T>* Cs = Cc + (int64_t)start * strideC;
++            auto fast = [&](auto defer_tag) -> bool {
++                constexpr bool D = decltype(defer_tag)::value;
++                if (gfx803_sgemm_g_launch<T, D>(tile, grid, stream, M, cols, K, alpha, As, lda, strideA, transA,
++                                                Bs, ldb, strideB, transB, beta, Cs, ldc, strideC))
++                    return true;
++                if (!transB && tile == 64) {
++                    if (batch_count == 1) {
++                        if (!transA) {
++                            hipLaunchKernelGGL((gfx803_sgemm_p_fast_kernel<4, false, T, D>), grid, block, 0, stream,
++                                               M, cols, K, alpha, As, lda, Bs, ldb, beta, Cs, ldc);
++                        } else {
++                            hipLaunchKernelGGL((gfx803_sgemm_p_fast_kernel<4, true, T, D>), grid, block, 0, stream,
++                                               M, cols, K, alpha, As, lda, Bs, ldb, beta, Cs, ldc);
++                        }
++                    } else {
++                        if (!transA) {
++                            hipLaunchKernelGGL((gfx803_sgemm_p_strided_batched_fast_kernel<4, false, T, D>), grid, block, 0,
++                                               stream, M, cols, K, alpha, As, lda, strideA, Bs, ldb, strideB, beta, Cs,
++                                               ldc, strideC);
++                        } else {
++                            hipLaunchKernelGGL((gfx803_sgemm_p_strided_batched_fast_kernel<4, true, T, D>), grid, block, 0,
++                                               stream, M, cols, K, alpha, As, lda, strideA, Bs, ldb, strideB, beta, Cs,
++                                               ldc, strideC);
++                        }
++                    }
++                    return true;
++                }
++                if (!transB && tile == 32) {
++                    if (batch_count == 1) {
++                        if (!transA) {
++                            hipLaunchKernelGGL((gfx803_sgemm_p2_fast_kernel<false, T, D>), grid, block, 0, stream,
++                                               M, cols, K, alpha, As, lda, Bs, ldb, beta, Cs, ldc);
++                        } else {
++                            hipLaunchKernelGGL((gfx803_sgemm_p2_fast_kernel<true, T, D>), grid, block, 0, stream,
++                                               M, cols, K, alpha, As, lda, Bs, ldb, beta, Cs, ldc);
++                        }
++                    } else {
++                        if (!transA) {
++                            hipLaunchKernelGGL((gfx803_sgemm_p2_strided_batched_fast_kernel<false, T, D>), grid, block, 0,
++                                               stream, M, cols, K, alpha, As, lda, strideA, Bs, ldb, strideB, beta, Cs,
++                                               ldc, strideC);
++                        } else {
++                            hipLaunchKernelGGL((gfx803_sgemm_p2_strided_batched_fast_kernel<true, T, D>), grid, block, 0,
++                                               stream, M, cols, K, alpha, As, lda, strideA, Bs, ldb, strideB, beta, Cs,
++                                               ldc, strideC);
++                        }
++                    }
++                    return true;
++                }
++                return false;
++            };
++            const bool launched = fast(std::bool_constant<sizeof(T) == 2>());
++            if (!launched) {
++                if (batch_count == 1) {
++                    auto kernel = tile == 64 ? gfx803_sgemm_p_kernel<4, T>
++                                : tile == 32 ? gfx803_sgemm_p_kernel<2, T>
++                                             : gfx803_sgemm_kernel<T>;
++                    hipLaunchKernelGGL(kernel, grid, block, 0, stream,
++                                       M, cols, K, alpha, As, lda, transA, Bs, ldb, transB, beta, Cs, ldc);
++                } else {
++                    auto kernel = tile == 64 ? gfx803_sgemm_p_strided_batched_kernel<4, T>
++                                : tile == 32 ? gfx803_sgemm_p_strided_batched_kernel<2, T>
++                                             : gfx803_sgemm_strided_batched_kernel<T>;
++                    hipLaunchKernelGGL(kernel, grid, block, 0, stream,
++                                       M, cols, K, alpha, As, lda, strideA, transA, Bs, ldb, strideB, transB,
++                                       beta, Cs, ldc, strideC);
++                }
++            }
++            hipError_t err = hipGetLastError();
++            if (err != hipSuccess) return err;
++        }
++    }
++    return hipSuccess;
++}
++
++// Rows of a K-contiguous operand (op(A) = T, op(B) = N) 2 KiB or any multiple
++// of it apart all lie in one DRAM channel at each K offset (8 channels of 256
++// bytes), and a tile reads the same K offset of 64 to 192 rows at once, as do
++// all the tiles running beside it. With rows 16 elements further apart the
++// two-wavefront 64x64 tile ran fp16 TN 2.0-2.6x and fp32 TN 4-8x faster than
++// at 2 KiB multiples, the 64x64 tile 1.05-2.3x. Odd multiples of 1 KiB use two
++// channels (1.2-1.4x on the two-wavefront tile). Such an operand is copied,
++// rows padded by 16 elements, into per-stream scratch and the call runs on
++// the copy: every kernel sees the same values, so results are bit-identical.
++// The copy reads and writes each operand once; with it SDXL's 1280x2048x5120
++// linear (nn.Linear passes ld = K, 10 KiB rows) ran 6.29 -> 4.89 ms and fp32
++// TN 4096x2048x2048 14.5 -> 7.4 ms.
++template <typename T, int V>
++__global__ void __launch_bounds__(128)
++gfx803_pad_rows_kernel(const T* __restrict__ src, int ld_src, T* __restrict__ dst, int ld_dst, int K) {
++    typedef T vec __attribute__((ext_vector_type(V)));
++    const int64_t row = blockIdx.x;
++    const int kv = (int)(blockIdx.y * blockDim.x + threadIdx.x);
++    if (kv * V >= ld_dst) return;
++    const T* s = src + row * ld_src;
++    T* d = dst + row * ld_dst;
++    if (V == 1) {
++        d[kv] = kv < K ? s[kv] : T{};
++    } else {
++        vec v;
++        if (kv * V + V <= K) {
++            v = *reinterpret_cast<const vec*>(s + (int64_t)kv * V);
++        } else {
++            #pragma unroll
++            for (int e = 0; e < V; e++) v[e] = kv * V + e < K ? s[kv * V + e] : T{};
++        }
++        *reinterpret_cast<vec*>(d + (int64_t)kv * V) = v;
++    }
++}
++
++inline std::mutex& gfx803_pad_mutex() {
++    static std::mutex m;
++    return m;
++}
++
++// Scratch is per (device, stream) so copies of concurrent streams don't
++// overwrite each other; the caller holds gfx803_pad_mutex() from the copy to
++// the end of the GEMM launch so threads sharing a stream don't either.
++inline void* gfx803_pad_scratch(hipStream_t stream, size_t bytes) {
++    static std::map<std::pair<int, hipStream_t>, std::pair<void*, size_t>> bufs;
++    static const size_t cap = (size_t)gfx803_sgemm_env_long("GFX803_SGEMM_PAD_MAX_MB", 512) << 20;
++    if (bytes > cap) return nullptr;
++    int dev = 0;
++    if (hipGetDevice(&dev) != hipSuccess) return nullptr;
++    auto& b = bufs[{dev, stream}];
++    if (b.second < bytes) {
++        // Earlier kernels of this stream may still read the old buffer.
++        if (b.first) {
++            if (hipStreamSynchronize(stream) != hipSuccess) return nullptr;
++            (void)hipFree(b.first);
++            b = {nullptr, 0};
++        }
++        const size_t want = (bytes + (4u << 20) - 1) & ~(size_t)((4u << 20) - 1);
++        void* p = nullptr;
++        if (hipMalloc(&p, want) != hipSuccess) {
++            (void)hipGetLastError();
++            return nullptr;
++        }
++        b = {p, want};
++    }
++    return b.first;
++}
++
++template <typename T>
++inline int gfx803_pad_ld(int K) {
++    constexpr int e = (int)(1024 / sizeof(T));
++    int ld = (K + 15) / 16 * 16 + 16;
++    if (ld % e == 0) ld += 16;
++    return ld;
++}
++
++// Which operands to copy; bit 0 = A, bit 1 = B. Batched calls keep their
++// leading dimensions (their per-matrix copies would multiply the traffic).
++template <typename T>
++inline int gfx803_pad_wanted(int M, int N, int K, int batch, bool transA, bool transB, int lda, int ldb, int ldc) {
++    static const long mode = gfx803_sgemm_env_long("GFX803_SGEMM_PAD", 1);
++    if (mode == 0 || batch != 1 || !transA || transB || K < 64) return 0;
++    const int64_t ba = (int64_t)lda * sizeof(T), bb = (int64_t)ldb * sizeof(T);
++    const bool ca = ba % 1024 == 0, cb = bb % 1024 == 0;
++    if (!ca && !cb) return 0;
++    // The copy costs 4 bytes per element at ~200 GB/s; the gain is a fraction of
++    // 2*M*N*K flops, so small M or N does not repay it.
++    if (mode != 2 && (int64_t)M * N < 256 * ((int64_t)M + N)) return 0;
++    const bool one_channel = (ca && ba % 2048 == 0) || (cb && bb % 2048 == 0);
++    if (!one_channel && mode != 2) {
++        // Two channels: only the two-wavefront tile loses visibly there.
++        const int ldp = gfx803_pad_ld<T>(K);
++        if (gfx803_w2_pick_bn(M, N, K, batch, transA, transB, ldp, ldp, ldc, sizeof(T)) == 0) return 0;
++    }
++    return (ca ? 1 : 0) | (cb ? 2 : 0);
++}
++
++template <typename T>
++inline hipError_t gfx803_gemm_strided_batched(int M, int N, int K,
++                                              float alpha,
++                                              const T* A, int lda, int64_t strideA, bool transA,
++                                              const T* B, int ldb, int64_t strideB, bool transB,
++                                              float beta,
++                                              gfx803_out<T>* C, int ldc, int64_t strideC,
++                                              int batch_count,
++                                              hipStream_t stream = 0) {
++    const int want = alpha == 0.0f || K == 0
++                         ? 0
++                         : gfx803_pad_wanted<T>(M, N, K, batch_count, transA, transB, lda, ldb, ldc);
++    hipStreamCaptureStatus cap = hipStreamCaptureStatusNone;
++    if (want == 0 || hipStreamIsCapturing(stream, &cap) != hipSuccess || cap != hipStreamCaptureStatusNone)
++        return gfx803_gemm_strided_batched_impl<T>(M, N, K, alpha, A, lda, strideA, transA, B, ldb, strideB,
++                                                   transB, beta, C, ldc, strideC, batch_count, stream);
++    const int ldp = gfx803_pad_ld<T>(K);
++    const size_t bytes_a = (want & 1) ? ((size_t)M * ldp * sizeof(T) + 255) & ~(size_t)255 : 0;
++    const size_t bytes_b = (want & 2) ? ((size_t)N * ldp * sizeof(T) + 255) & ~(size_t)255 : 0;
++    std::lock_guard<std::mutex> lock(gfx803_pad_mutex());
++    char* scratch = static_cast<char*>(gfx803_pad_scratch(stream, bytes_a + bytes_b));
++    if (scratch != nullptr) {
++        (void)hipGetLastError();
++        auto copy = [&](const T* src, int ld_src, int rows, T* dst) {
++            constexpr int V = 16 / (int)sizeof(T);
++            const bool vec = K % V == 0 && (reinterpret_cast<uintptr_t>(src) % 16) == 0 &&
++                             ((size_t)ld_src * sizeof(T)) % 16 == 0;
++            const unsigned n = vec ? ldp / V : ldp;
++            const dim3 grid((unsigned)rows, (n + 127) / 128);
++            if (vec)
++                hipLaunchKernelGGL((gfx803_pad_rows_kernel<T, V>), grid, dim3(128), 0, stream, src, ld_src, dst, ldp, K);
++            else
++                hipLaunchKernelGGL((gfx803_pad_rows_kernel<T, 1>), grid, dim3(128), 0, stream, src, ld_src, dst, ldp, K);
++        };
++        if (want & 1) {
++            T* dst = reinterpret_cast<T*>(scratch);
++            copy(A, lda, M, dst);
++            A = dst;
++            lda = ldp;
++        }
++        if (want & 2) {
++            T* dst = reinterpret_cast<T*>(scratch + bytes_a);
++            copy(B, ldb, N, dst);
++            B = dst;
++            ldb = ldp;
++        }
++        hipError_t err = hipGetLastError();
++        if (err != hipSuccess) return err;
++    }
++    return gfx803_gemm_strided_batched_impl<T>(M, N, K, alpha, A, lda, strideA, transA, B, ldb, strideB, transB,
++                                               beta, C, ldc, strideC, batch_count, stream);
++}
++
++
++inline hipError_t gfx803_sgemm_strided_batched(int M, int N, int K,
++                                               float alpha,
++                                               const float* A, int lda, int64_t strideA, bool transA,
++                                               const float* B, int ldb, int64_t strideB, bool transB,
++                                               float beta,
++                                               float* C, int ldc, int64_t strideC,
++                                               int batch_count,
++                                               hipStream_t stream = 0) {
++    return gfx803_gemm_strided_batched<float>(M, N, K, alpha, A, lda, strideA, transA, B, ldb, strideB,
++                                              transB, beta, C, ldc, strideC, batch_count, stream);
++}
++
++// C's columns go out in launches of at most GFX803_SGEMM_MAX_GRID_YZ tiles
++// (grid Y limit), each with B and C advanced to its first column, so any N
++// runs on these kernels. Handing a wide GEMM to rocBLAS instead would compute
++// it on the Tensile kernels this shim exists to avoid; a 4x3 @ 3x4.9M filter
++// transform is one such shape. Any error left pending by earlier unrelated
++// work is cleared first, so a stale error can't be reported as a failure of
++// this launch.
++inline hipError_t gfx803_sgemm(int M, int N, int K,
++                               float alpha,
++                               const float* A, int lda, bool transA,
++                               const float* B, int ldb, bool transB,
++                               float beta,
++                               float* C, int ldc,
++                               hipStream_t stream = 0) {
++    return gfx803_sgemm_strided_batched(M, N, K, alpha, A, lda, 0, transA, B, ldb, 0, transB,
++                                        beta, C, ldc, 0, 1, stream);
++}
+--- /dev/null
++++ b/engine/src/prefill/polaris/polaris_gemm.cu
+@@ -0,0 +1,52 @@
++// See polaris_gemm.hpp. The kernels are spy1134's (gfx803_sgemm.h, https://github.com/spy1134/rocm-gfx803, MIT, Copyright (c) 2026
++// spy1134, Schaka and contributors), changed to read FP16 or BF16 and to write FP32.
++#include "polaris_gemm.hpp"
++
++#include <hip/hip_runtime.h>
++
++#include <climits>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++
++#include "gfx803_sgemm.h"
++
++namespace strata::prefill {
++namespace {
++
++bool enabled() {
++    static const bool on = [] {
++        const char* e = std::getenv("STRATA_GFX803_GEMM");
++        if (e != nullptr && std::atoi(e) == 0) return false;
++        int dev = 0;
++        hipDeviceProp_t p;
++        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) return false;
++        if (std::strncmp(p.gcnArchName, "gfx803", 6) != 0) return false;
++        std::fprintf(stderr, "strata prefill: Polaris kernels for the FP16 / BF16 matrix products (STRATA_GFX803_GEMM=0: rocBLAS)\n");
++        return true;
++    }();
++    return on;
++}
++
++}  // namespace
++
++bool polaris_gemm(void* stream, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
++                  int64_t ldx, int64_t ldy, float beta) {
++    if (T <= 0 || N <= 0 || K <= 0 || !X || !W || !Y || ldx < K || ldy < N) return false;
++    if (T > INT_MAX || N > INT_MAX || K > INT_MAX || ldx > INT_MAX || ldy > INT_MAX) return false;
++    if (N > 128 && N <= 256 && K >= 8192) return false;   // 256 x 8192: rocBLAS is as fast or faster (RX 580)
++    if (!enabled()) return false;
++    const auto run = [&](auto tag) {
++        using E = decltype(tag);
++        return gfx803_gemm_strided_batched<E>((int) N, (int) T, (int) K, 1.0f, reinterpret_cast<const E*>(W), (int) K, 0, true,
++                                              reinterpret_cast<const E*>(X), (int) ldx, 0, false, beta, Y, (int) ldy, 0, 1,
++                                              (hipStream_t) stream);
++    };
++    const hipError_t e = bf16 ? run(__bf16{}) : run(_Float16{});
++    if (e == hipSuccess) return true;
++    std::fprintf(stderr, "strata prefill: Polaris matrix product failed (%s), N=%lld T=%lld K=%lld\n", hipGetErrorString(e),
++                 (long long) N, (long long) T, (long long) K);
++    std::abort();   // part of it may be queued already: a second pass with beta != 0 would add twice
++}
++
++}  // namespace strata::prefill
+--- /dev/null
++++ b/engine/src/prefill/polaris/polaris_gemm.hpp
+@@ -0,0 +1,14 @@
++// Polaris (gfx803) kernels for the prompt path's matrix products: FP16 or BF16 operands, FP32 result.
++// One function; everything else lives in polaris_gemm.cu and gfx803_sgemm.h.
++#pragma once
++#include <cstdint>
++
++namespace strata::prefill {
++
++/// Y[T, N] = X[T, K] . W[N, K]^T + beta * Y, all row-major (rows ldy / ldx / K apart), queued on `stream` (a hipStream_t).
++/// False, with nothing queued, when the call is not one these kernels take: another card, a shape where rocBLAS measured
++/// faster, or STRATA_GFX803_GEMM=0. The caller then runs its usual library call.
++bool polaris_gemm(void* stream, bool bf16, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
++                  int64_t ldx, int64_t ldy, float beta);
++
++}  // namespace strata::prefill
