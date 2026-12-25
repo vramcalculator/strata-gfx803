@@ -9,11 +9,13 @@
 
 Time to first token on the same prompts, each release with its own launcher. Two fresh starts each, 32K context.
 
-| Prompt | v0.5.0 (Strata 0.2.37) | v0.6.0 kernels |
-|---|---:|---:|
-| about 1,000 tokens | 6.5 and 7.1 s | 4.5 and 4.5 s |
-| about 2,000 tokens | 11.3 and 12.6 s | 8.4 and 9.7 s |
-| about 6,000 tokens (two prompts per start) | 31.2 to 34.3 s | 23.3 to 23.8 s |
+| Prompt | v0.5.0 (Strata 0.2.37) | v0.6.0 kernels | Prefill |
+|---|---:|---:|---:|
+| about 1,100 tokens | 6.5 and 7.1 s | 4.5 and 4.5 s | 163 to 245 tok/s (+50%) |
+| about 2,100 tokens | 11.3 and 12.6 s | 8.4 and 9.7 s | 179 to 237 tok/s (+32%) |
+| about 6,300 tokens (two prompts per start) | 31.2 to 34.3 s | 23.3 to 23.8 s | 194 to 269 tok/s (+39%) |
+
+Prefill here is prompt tokens divided by the time to first token, averaged.
 
 These runs had `STRATA_HC_Q8` off. It acts on replies, not on prompt reading.
 

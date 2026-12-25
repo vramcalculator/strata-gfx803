@@ -4,6 +4,8 @@ Run [Strata](https://github.com/Niko1221/Strata), the hot-expert MoE inference e
 a card that Ubuntu's ROCm 7.1 refuses and that Strata does not list. Live-verified with **Qwen 4 35B-A3B**,
 **Inkling 2 Mini**, and **Qwen 3.8 Flash-Next** (community verified by `@lazyprogrammerio`), plus an experimental `gfx803` binary for **Qwen 3.6 35B-A3B**.
 
+**New in `v0.6.0`: prefill is 32 to 50% faster than `v0.5.0`**, up to 302 tok/s on an 8,000-token prompt, with kernels written for Polaris. [Numbers below](#what-is-new-in-v060-prefill-32-to-50-faster).
+
 Everything here was measured on one machine: Intel Core i5-6600 (4 cores), 16 GB DDR4-2133 (15.06 GiB usable RAM),
 Sapphire Nitro+ RX 580 8 GB (GDDR5, PCIe 3.0 x16), Ubuntu 26.04. Write-up:
 [Strata on RX 580](https://vramcalculator.com/strata-on-rx-580/) and
@@ -15,21 +17,34 @@ All CLI benchmark figures below are medians of 3 fresh starts on the current pat
 `results/0232-native/` (v0.2.32 native + `#8332` `HostGraphLaunch`),
 `results/0230-native/` (v0.2.30 native), `results/gsq-rco-iq3s/` (v0.2.29) and `results/v2-bench/` (v0.2.28).
 
-## What is new in `v0.6.0`: Strata `v0.2.42` and kernels written for Polaris
+## What is new in `v0.6.0`: prefill 32 to 50% faster
 
-- **Prompts are read faster.** On the same prompts, a 6,000-token prompt starts answering in 23 to 24 seconds. `v0.5.0` took 31 to 34 seconds on the same PC. An 8,000-token prompt reads at about 302 tok/s.
+| Prefill, Qwen 4 35B on an RX 580 8 GB | `v0.5.0` | `v0.6.0` | Gain |
+|---|---:|---:|---:|
+| 1,100-token prompt | 163 tok/s | **245 tok/s** | **+50%** |
+| 2,100-token prompt | 179 tok/s | **237 tok/s** | **+32%** |
+| 6,300-token prompt | 194 tok/s | **269 tok/s** | **+39%** |
+
+Same PC, same prompts, averages of two starts each, measured as prompt tokens divided by the wait for the first word.
+
+An 8,000-token prompt reads at **302 tok/s**, against 232 tok/s with our kernels off (**+30%**).
+
+The gain comes from new prompt kernels for Polaris: 16-bit matrix kernels, int8 expert kernels and a one-pass attention kernel. A 6,300-token prompt now starts answering in 23 to 24 seconds instead of 31 to 34. Reply speed is not higher than in `v0.5.0`.
+
+Also new:
+
+- **Strata `v0.2.42`** and its official interface.
 - **A Performance / Normal choice**, in the interface and in the terminal.
 - **A PCIe link script.** Some cards stay at the slowest link speed for a whole run. `pcie-link-lock.sh` shows it and fixes it.
 - **Inkling 2 Mini starts on other PCs.** Earlier downloads lacked one library it needs.
-- **Reply speed is not higher than `v0.5.0`.** The gain is in prompt reading.
 
 ### What improved and what did not
 
 | | `v0.5.0` | `v0.6.0` | |
 |---|---:|---:|---|
-| 1,000-token prompt, wait for the first word | 6.5 to 7.1 s | 4.5 s | **Improved** |
-| 2,000-token prompt | 11.3 to 12.6 s | 8.4 to 9.7 s | **Improved** |
-| 6,000-token prompt | 31.2 to 34.3 s | 23.3 to 23.8 s | **Improved** |
+| Prefill, 1,100-token prompt | 163 tok/s (6.5 to 7.1 s wait) | 245 tok/s (4.5 s) | **+50%** |
+| Prefill, 2,100-token prompt | 179 tok/s (11.3 to 12.6 s) | 237 tok/s (8.4 to 9.7 s) | **+32%** |
+| Prefill, 6,300-token prompt | 194 tok/s (31.2 to 34.3 s) | 269 tok/s (23.3 to 23.8 s) | **+39%** |
 | Inkling 2 Mini on other PCs | could fail to start | starts | **Fixed** |
 | Reply speed, Qwen 4 | 28.7 tok/s | 27.2 and 30.7 tok/s | Not improved |
 | Reply speed, Inkling 2 Mini | 5.9 tok/s | 5.7 to 6.2 tok/s | Not improved |
@@ -39,11 +54,11 @@ Same PC for both versions, and the same prompts for the Qwen 4 rows. The Qwen 4 
 
 **OpenCode session with the Performance settings** (98K context, MTP and picture reading on; the job was a 3D calculator video in Blender):
 
-| Requests | Tokens written | Reply speed | Prompt reading | Largest prompt | Errors |
+| Requests | Tokens written | Reply speed | Prefill | Largest prompt | Errors |
 |---:|---:|---:|---:|---:|---:|
 | 35 | 53,404 | 30.7 tok/s | 231 to 284 tok/s | 64,439 tokens | 0 |
 
-Our `v0.5.0` OpenCode session ran at 30.2 tok/s on a different job, so replies are about the same there too.
+Our `v0.5.0` OpenCode session read prompts at 146 to 217 tok/s and replied at 30.2 tok/s, on a different job. Prefill went up, replies stayed about the same.
 
 Numbers and method: [results/0242-native/SUMMARY.md](results/0242-native/SUMMARY.md).
 
