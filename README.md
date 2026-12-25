@@ -225,6 +225,18 @@ Independent community verification ([thread 1/4](https://x.com/Tttp7k/status/213
   - `--expert-cache-device1` and `--peer-device` gave no gain over 1 GPU on an 18-core CPU.
   - Skip `--pipeline-windows 2`: no speedup and triggers verify deadlock `#267`.
 
+## Custom RX 580 kernels: 285 tok/s prefill (card owner run)
+
+A card owner reported this in a YouTube comment (25 December 2026) on an **RX 580 8 GB**, i5-13400F, 32 GB RAM at 2133, Ubuntu 24.04:
+
+| Model | Context | Prefill (9.8K prompt) | Decode, text | Decode, code |
+|---|---:|---:|---:|---:|
+| Qwen 4 35B-A3B Unbound, `IQ3_S` | 128K | **~285 tok/s** | ~33 tok/s | **~44 tok/s** |
+
+**These are not the kernels in our releases.** The owner had new RX 580 kernels written for the card with Claude and credits them for the prefill
+gain. For scale, `v0.5.0` read an 8K prompt at 227 tok/s on our i5-6600 box, with a different prompt, model file and CPU. The kernel code and
+the Strata version were not shared, so we have not reproduced it.
+
 ## Headline: ISTA GSQ-RCO IQ3_S + built-in MTP on Strata v0.2.29 (24.8 to 28.8 tok/s)
 
 The best setup measured on this 8 GB / 16 GB machine is
@@ -329,7 +341,8 @@ instead of 21.2, and the two builds gave different tokens. The current patch fix
 
 ## What does not help on Polaris prefill
 
-Two prefill ideas were tested on `v0.2.29` and closed so the next builder does not spend time repeating them:
+Two prefill ideas were tested on `v0.2.29` and closed so the next builder does not spend time repeating them.
+They do not rule out better kernels: see the 285 tok/s card owner run above.
 
 - **RDNA1 SDWA `dp4a`:** the gfx906 compat path already goes through `strata_hip.h` and clang already emits `344,924`
   `v_mul_i32_i24_sdwa` instructions in the `gfx803` binary. More importantly, Qwen 4 prefill runs 40 of 40 layers on the
