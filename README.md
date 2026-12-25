@@ -52,13 +52,13 @@ Also new:
 
 Same PC for both versions, and the same prompts for the Qwen 4 rows. The Qwen 4 rows were run with `STRATA_HC_Q8` off. Turning it on, as Performance does, made replies about 10% faster in our runs inside `v0.6.0`.
 
-**OpenCode session with the Performance settings** (98K context, MTP and picture reading on; the job was a 3D calculator video in Blender):
+**OpenCode session with the Performance settings** (98K context, MTP and picture reading on):
 
 | Requests | Tokens written | Reply speed | Prefill | Largest prompt | Errors |
 |---:|---:|---:|---:|---:|---:|
-| 35 | 53,404 | 30.7 tok/s | 231 to 284 tok/s | 64,439 tokens | 0 |
+| 36 | 53,300 | 30.7 tok/s | 248 to 289 tok/s | 64,439 tokens | 0 |
 
-Our `v0.5.0` OpenCode session read prompts at 146 to 217 tok/s and replied at 30.2 tok/s, on a different job. Prefill went up, replies stayed about the same.
+Our `v0.5.0` OpenCode session read prompts at 185 to 218 tok/s and replied at 30.6 tok/s, on a different job. How we count: [docs/SESSION-REPORT.md](https://github.com/vramcalculator/strata-gfx803/blob/main/docs/SESSION-REPORT.md). Prefill went up, replies stayed about the same.
 
 Numbers and method: [results/0242-native/SUMMARY.md](results/0242-native/SUMMARY.md).
 

@@ -38,7 +38,7 @@ These runs had `STRATA_HC_Q8` off. It acts on replies, not on prompt reading.
 ## Also run
 
 - 98K context with MTP and image reading: code, tool call, long prompt and image, in `performance` (7,297 MiB peak) and `normal` (7,690 MiB).
-- One OpenCode session on the `performance` settings, 98K context with MTP and picture reading: 35 requests, 53,404 tokens, 30.7 tok/s replies, 231 to 284 tok/s prompt reading, largest prompt 64,439 tokens, no errors. Pictures are read on the CPU and took 14 to 97 s each.
+- One OpenCode session on the `performance` settings, 98K context with MTP and picture reading: 36 requests, 53,300 tokens, 30.7 tok/s replies, 248 to 289 tok/s prompt reading on requests with 3,000+ new tokens, largest prompt 64,439 tokens, no errors. Pictures are read on the CPU and took 14 to 97 s each.
 
 - Inkling 2 Mini `SQ-10`: self-check passed and it answered through the server at 5.7 to 6.2 tok/s, the same speed as before.
 
