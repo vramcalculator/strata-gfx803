@@ -39,7 +39,7 @@ The wait before an 8,000-token prompt starts answering: 23.3 to 16.0 s (Q4_K_S),
 Good to know:
 
 - **DFlash2 works on one card only.** With `--layer-split auto` on two cards it crashed for a user, so the launcher now stops with a clear message there. Use MTP on two cards.
-- **Two cards work with MTP.** [@stakushiro](https://x.com/stakushiro) ran `v0.7.1` on two RX 580, with their own build, under difficult conditions: an old server with two CPUs, no AVX2, and one card with a mining BIOS. Two cards with their official BIOS in a modern PC should be easier. The second card adds memory for experts and long context, so don't expect double the speed.
+- **Two cards work with MTP**, tested with the release package by [@s-abhinav](https://github.com/s-abhinav) ([#10](https://github.com/vramcalculator/strata-gfx803/issues/10)) on two RX 580 in a regular PC. [@stakushiro](https://x.com/stakushiro) also ran `v0.7.1` on two RX 580, with their own build, under difficult conditions: an old server with two CPUs, no AVX2, and one card with a mining BIOS. The second card adds memory for experts and long context, so don't expect double the speed.
 - **MTP is still the drafter to use on this card.** On our PC DFlash2 wrote at 39.1 and 40.3 tok/s with this version.
 
 Numbers and method: [results/0247-native/SUMMARY.md](results/0247-native/SUMMARY.md).
