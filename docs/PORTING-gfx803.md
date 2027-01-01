@@ -45,6 +45,8 @@ These are small and have nothing to do with speed:
 
 "Gain" is one switch at a time on my PC. The gains come from different days and do not add up.
 
+Most of the Polaris kernels in v0.7.0 and v0.7.1 were written by [@Max-Korinek](https://github.com/Max-Korinek) ([#2](https://github.com/vramcalculator/strata-gfx803/issues/2), [#5](https://github.com/vramcalculator/strata-gfx803/issues/5)). The last column names the author of each one.
+
 | Kernel | What it does | Switch | Gain | By |
 |---|---|---|---|---|
 | `expk803` | prompt experts in Q4_K, Q5_K, Q6_K, IQ4_XS | `STRATA_GFX803_EXPERT_KQ` | +24% prompts, Q4_K_S, 6K | VRAMCalculator |
@@ -68,7 +70,7 @@ Settings without new code: `STRATA_SPEC_FIXED=1` with `STRATA_SPEC_COST=1`, 36.9
 ## Known limits
 
 - DFlash2 with `--layer-split auto` crashed on two cards for one user, so the launcher refuses it there. It works on one card, where MTP is a little faster.
-- Two cards with MTP work in v0.7.1, tested by one card owner with their own build. The OpenCL kernels (`kq803`) are loaded once for each card.
+- Two cards with MTP work in v0.7.1, tested with the release package (issue 10). The OpenCL kernels (`kq803`) are loaded once for each card.
 - One RX 590 owner reported GPU hangs on v0.7.0 (issue 7). I could not reproduce them, and the cause is not known.
 - `--kv q4_0` skips `attn803`, so long prompts are slower than with `int8`.
 - Models that need wave32 kernels do not run: Mistral 5 Nano, Hy4 Flash, Ling 3.2 Air, Glimmer.
